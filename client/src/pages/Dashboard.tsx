@@ -1,13 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, Copy, Plus, Trash2, UserPlus } from 'lucide-react';
+import { ArrowRight, Copy, Plus, Trash2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import api, { messageOf } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import type { EventCard } from '../types';
 import ConfirmModal from '../components/ConfirmModal';
-import CreateAdminModal from '../components/CreateAdminModal';
 import Page from '../components/Page';
 
 const count = (n: number, one: string, many: string) => `${n.toLocaleString('en-IN')} ${n === 1 ? one : many}`;
@@ -20,7 +19,6 @@ export default function Dashboard() {
   const [title, setTitle] = useState('');
   const [creating, setCreating] = useState(false);
   const [search, setSearch] = useState('');
-  const [addingHost, setAddingHost] = useState(false);
   const [removing, setRemoving] = useState<EventCard | null>(null);
 
   const load = () =>
@@ -117,25 +115,18 @@ export default function Dashboard() {
 
       <div className="mt-14 flex flex-wrap items-center justify-between gap-4">
         <h2 className="text-3xl">Your events</h2>
-        <div className="flex flex-wrap gap-3">
-          {events && events.length > 6 && (
-            <label>
-              <span className="sr-only">Search events</span>
-              <input
-                type="search"
-                className="input !min-h-12 !w-60 !rounded-full"
-                placeholder="Title or code"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-              />
-            </label>
-          )}
-          {isAdmin && (
-            <button type="button" className="btn btn-quiet" onClick={() => setAddingHost(true)}>
-              <UserPlus /> Add a host
-            </button>
-          )}
-        </div>
+        {events && events.length > 6 && (
+          <label>
+            <span className="sr-only">Search events</span>
+            <input
+              type="search"
+              className="input !min-h-12 !w-60 !rounded-full"
+              placeholder="Title or code"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+        )}
       </div>
 
       {!events ? (
@@ -200,7 +191,6 @@ export default function Dashboard() {
         </ul>
       )}
 
-      {addingHost && <CreateAdminModal onClose={() => setAddingHost(false)} />}
       <ConfirmModal
         isOpen={!!removing}
         title={`Delete ${removing?.title}?`}

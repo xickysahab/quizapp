@@ -9,7 +9,7 @@ export interface AuthRequest extends Request {
   };
 }
 
-export const authenticateHost = (req: AuthRequest, res: Response, next: NextFunction): void => {
+export const authenticateHost = async (req: AuthRequest, res: Response, next: NextFunction): Promise<void> => {
   const authHeader = req.headers.authorization;
 
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -27,6 +27,12 @@ export const authenticateHost = (req: AuthRequest, res: Response, next: NextFunc
 
   if (!decoded) {
     res.status(401).json({ message: 'Invalid or expired token.' });
+    return;
+  }
+
+  // A 401 also signs the browser out, which is what a deactivated host should see.
+  if (!(await findUser(decoded.userId))) {
+    res.status(401).json({ message: 'This account is not active.' });
     return;
   }
 

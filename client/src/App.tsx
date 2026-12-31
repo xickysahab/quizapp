@@ -13,6 +13,7 @@ const Dashboard = lazy(() => import('./pages/Dashboard'));
 const EventDetails = lazy(() => import('./pages/EventDetails'));
 const HostLive = lazy(() => import('./pages/HostLive'));
 const ActivityLogs = lazy(() => import('./pages/ActivityLogs'));
+const Hosts = lazy(() => import('./pages/Hosts'));
 
 const HostOnly = ({ children }: { children: ReactNode }) => {
   const { isAuthenticated } = useAuth();
@@ -41,6 +42,7 @@ export default function App() {
               <Route path="/dashboard" element={<HostOnly><Dashboard /></HostOnly>} />
               <Route path="/events/:id" element={<HostOnly><EventDetails /></HostOnly>} />
               <Route path="/host/live/:id" element={<HostOnly><HostLive /></HostOnly>} />
+              <Route path="/admin/hosts" element={<HostOnly><Hosts /></HostOnly>} />
               <Route path="/admin/logs" element={<HostOnly><ActivityLogs /></HostOnly>} />
               <Route path="*" element={<Navigate to="/" replace />} />
             </Routes>

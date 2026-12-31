@@ -22,8 +22,10 @@ const words: Record<string, string> = {
   ADD_QUESTION: 'added the question',
   UPDATE_QUESTION: 'edited the question',
   DELETE_QUESTION: 'deleted the question',
+  ACTIVATE_HOST: 'activated the host',
+  DEACTIVATE_HOST: 'deactivated the host',
 };
-const removes = (action: string) => /DELETE|CLEAR/.test(action);
+const removes = (action: string) => /DELETE|CLEAR|DEACTIVATE/.test(action);
 
 const day = new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
 const time = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit' });

@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { register, login } from '../controllers/auth.controller';
-import { authenticateHost } from '../middleware/auth.middleware';
+import { getHosts, login, register, setHostActive } from '../controllers/auth.controller';
+import { authenticateHost, requireAdmin } from '../middleware/auth.middleware';
 import { rateLimit } from '../utils/rateLimit';
 
 const router = Router();
@@ -19,5 +19,7 @@ const loginLimiter = rateLimit({
 
 router.post('/register', authenticateHost, register);
 router.post('/login', loginLimiter, login);
+router.get('/hosts', authenticateHost, requireAdmin, getHosts);
+router.put('/hosts/:id', authenticateHost, requireAdmin, setHostActive);
 
 export default router;

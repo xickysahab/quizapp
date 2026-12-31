@@ -9,7 +9,7 @@ interface ConfirmModalProps {
   onCancel: () => void;
 }
 
-/** For things that cannot be undone. */
+/** Asks once more before something that hurts if it was a slip. */
 export default function ConfirmModal({ isOpen, title, message, confirmText, onConfirm, onCancel }: ConfirmModalProps) {
   if (!isOpen) return null;
   return (

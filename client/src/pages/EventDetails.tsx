@@ -150,7 +150,7 @@ export default function EventDetails() {
           </p>
         </div>
       ) : (
-        <ol className="mt-6 grid gap-5">
+        <ol className="mt-6 grid grid-cols-1 gap-5">
           {event.questions.map((question, i) => {
             const photo = photoUrl(question);
             return (
@@ -180,7 +180,7 @@ export default function EventDetails() {
                   {photo && (
                     <img src={photo} alt="" loading="lazy" className="h-36 w-full shrink-0 rounded-2xl border border-line object-cover sm:w-52" />
                   )}
-                  <ul className="grid flex-1 content-start gap-2.5 md:grid-cols-2">
+                  <ul className="grid min-w-0 flex-1 grid-cols-1 content-start gap-2.5 md:grid-cols-2">
                     {question.options.map((option, o) => (
                       <li key={o} className="flex items-center gap-3 rounded-2xl border border-line bg-white/90 px-3.5 py-2.5">
                         <span className="letter !h-8 !w-8 text-sm">{LETTERS[o]}</span>

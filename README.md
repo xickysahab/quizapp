@@ -34,6 +34,9 @@ A presenter clicker runs everything else:
 - **Download report** holds every person's answers with their name, so do not tell the
   hall that nobody can see them.
 
+An admin adds hosts on the **Hosts** page and can deactivate one there. That host is signed
+out at once and cannot sign in. Their events stay, and the admin can run them.
+
 ## Setup
 
 ### Server
