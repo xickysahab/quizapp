@@ -1,0 +1,20 @@
+# The website. The API is the Render web service "quizapp" (root folder: server).
+services:
+  - type: web
+    name: sahajometer
+    runtime: static
+    rootDir: client
+    buildCommand: npm ci --include=dev && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_URL
+        value: https://quizapp-cru4.onrender.com
+    routes:
+      # Every address belongs to the app, so a reload in the middle of a show works.
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    headers:
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
