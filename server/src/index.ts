@@ -34,6 +34,10 @@ if (trustProxy) {
 app.disable('x-powered-by');
 
 const httpServer = createServer(app);
+// Node drops an idle connection after 5 s. A proxy that reuses one at that moment
+// answers a phone with a 502, so outlast the proxy instead.
+httpServer.keepAliveTimeout = 120_000;
+httpServer.headersTimeout = 125_000;
 
 const io = new Server(httpServer, {
   cors: {
@@ -50,7 +54,7 @@ if (redisEnabled) {
   console.log('Socket.IO Redis adapter enabled.');
 } else {
   const warning =
-    'REDIS_URL is not set: live state is per-process. Run exactly one instance, and do not deploy while an event is live.';
+    'REDIS_URL is not set: a message reaches only the phones on this instance. Run exactly one, and do not deploy while an event is live.';
   if (process.env.NODE_ENV === 'production') {
     console.warn(`WARNING: ${warning}`);
   } else {
@@ -59,10 +63,13 @@ if (redisEnabled) {
 }
 
 initializeSocket(io);
+app.set('io', io);
 
 app.use(cors({
   origin: frontendOrigin,
   methods: ['GET', 'POST', 'PUT', 'DELETE'],
+  // Let a phone ask permission once, not before every answer.
+  maxAge: 86400,
 }));
 
 // This server only ever returns JSON and CSV, so a handful of headers covers it.

@@ -1,7 +1,9 @@
 import axios from 'axios';
 
+export const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:5000',
+  baseURL: API_URL,
   // Under a heavy answer burst a request can queue for a long time. Failing at 20s
   // frees the browser connection instead of leaving it hanging indefinitely.
   timeout: 20000,
@@ -37,5 +39,9 @@ api.interceptors.response.use(
     return Promise.reject(error);
   }
 );
+
+/** The server's own message for a failed request, or a fallback in plain words. */
+export const messageOf = (error: unknown, fallback: string): string =>
+  (axios.isAxiosError(error) && error.response?.data?.message) || fallback;
 
 export default api;

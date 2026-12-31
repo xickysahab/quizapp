@@ -1,691 +1,443 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { motion } from 'framer-motion';
-import { Play, Square, ChevronRight, ChevronLeft, Users, BarChart3, Radio, Award, LogOut, QrCode, X, Clock, Info } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ChevronLeft, ChevronRight, Info, Lock, Maximize, RotateCcw, X } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import brandLogo from '../assets/sahaj-spirit.jpeg';
-import { SAHAJOMETER_PRESET } from '../constants/presets';
-import { socket, connectSocket } from '../socket/socket';
-import api from '../services/api';
 import toast from 'react-hot-toast';
+import api, { messageOf } from '../services/api';
+import { ask, connectSocket, socket } from '../socket/socket';
+import { photoUrl, syncClock, useSecondsLeft } from '../lib/live';
+import { LETTERS, resolveConfig } from '../lib/resultConfig';
+import { fitText, lineHeight, u } from '../lib/stage';
+import type { Question, QuizEvent, Summary } from '../types';
+import Backdrop from '../components/Backdrop';
 import ConfirmModal from '../components/ConfirmModal';
+import { Emblem } from '../components/Emblem';
+import Gathering from '../components/Gathering';
+import HallResult from '../components/HallResult';
+import Modal from '../components/Modal';
+import Timer from '../components/Timer';
 
-const getImageSrc = (img: any) => {
-  if (!img) return '';
-  if (typeof img === 'string') return img;
-  if (img.type === 'Buffer' && img.data) {
-    return new TextDecoder().decode(new Uint8Array(img.data));
-  }
-  if (typeof img === 'object') {
-    const values = Object.values(img) as number[];
-    if (values.length > 0 && typeof values[0] === 'number') {
-      return new TextDecoder().decode(new Uint8Array(values));
-    }
-  }
-  return '';
-};
+/** What the server says is on. Without a start time the answers are locked. */
+interface Stage {
+  questionId: string | null;
+  startedAt: number | null;
+}
 
-const HostLive: React.FC = () => {
+interface Counts {
+  participantCount: number;
+  responseCount: number;
+}
+
+const nothing: Stage = { questionId: null, startedAt: null };
+const number = (n: number) => n.toLocaleString('en-IN');
+
+export default function HostLive() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  // Kept in the address too, so reloading the last picture brings it back.
+  const [showFinal, setShowFinal] = useState(() => new URLSearchParams(window.location.search).has('results'));
 
-  const [event, setEvent] = useState<any>(null);
-  // Read by the socket handlers, which are registered once and must not close
-  // over a stale `event`.
-  const eventRef = useRef<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [confirmModal, setConfirmModal] = useState<{isOpen: boolean, action: 'conclude' | 'exit' | null}>({ isOpen: false, action: null });
-  const [currentQuestionIndex, setCurrentQuestionIndex] = useState(-1);
-  const [participantCount, setParticipantCount] = useState(0);
-  const [responsesCount, setResponsesCount] = useState(0);
-  const [showInfoModal, setShowInfoModal] = useState(false);
+  const [event, setEvent] = useState<QuizEvent | null>(null);
+  const [stage, setStage] = useState<Stage>(nothing);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [people, setPeople] = useState(0);
+  const [answers, setAnswers] = useState(0);
+  const [synced, setSynced] = useState(false);
+  const [connected, setConnected] = useState(true);
+  const [idle, setIdle] = useState(false);
+  const [leaving, setLeaving] = useState(false);
+  const [showNote, setShowNote] = useState(false);
+  const busy = useRef(false);
 
-  const [showFinalSummary, setShowFinalSummary] = useState(false);
-  const [summaryData, setSummaryData] = useState<any>(null);
-  const [showQR, setShowQR] = useState(false);
-  const [questionStartedAt, setQuestionStartedAt] = useState<number | null>(null);
-  const [timeLeft, setTimeLeft] = useState<number | null>(null);
+  const loadSummary = useCallback(
+    () =>
+      api
+        .get<Summary>(`/analytics/events/${id}/summary`)
+        .then(({ data }) => setSummary(data))
+        .catch((error) => toast.error(messageOf(error, 'The final result did not load. Press R to try again.'))),
+    [id]
+  );
 
   useEffect(() => {
-    let cancelled = false;
-
-    const fetchEventDetails = async () => {
-      try {
-        const response = await api.get(`/events/${id}`);
-        if (cancelled) return;
-        const loaded = response.data.event;
-        eventRef.current = loaded;
-        setEvent(loaded);
-        // The header now reports live connections, which only the socket knows,
-        // so the lifetime participant count from the API is not seeded here.
-
-        if (loaded.isLive && loaded.currentQuestionId) {
-          const idx = loaded.questions.findIndex((q: { id: string }) => q.id === loaded.currentQuestionId);
-          if (idx >= 0) setCurrentQuestionIndex(idx);
-        }
-      } catch (error) {
-        console.error('Failed to fetch event', error);
-        navigate('/dashboard');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-
-    fetchEventDetails();
-    return () => {
-      cancelled = true;
-    };
+    api
+      .get(`/events/${id}`)
+      .then(({ data }) => setEvent(data.event))
+      .catch(() => navigate('/dashboard'));
   }, [id, navigate]);
 
   useEffect(() => {
-    if (!id) return;
+    if (showFinal) void loadSummary();
+  }, [showFinal, loadSummary]);
 
-    connectSocket();
+  useEffect(() => {
+    window.history.replaceState(window.history.state, '', window.location.pathname + (showFinal ? '?results' : ''));
+  }, [showFinal]);
 
-    // The host is put back into the `host-<eventId>` room on every (re)connect;
-    // without this a brief network drop freezes the counters for good.
-    const joinRoom = () => {
+  // The stage only ever shows what the server announced. A second host screen, such as
+  // the anchor's phone, follows along and can drive the show too.
+  useEffect(() => {
+    const join = () => {
+      setConnected(true);
       socket.emit('host:join', id);
     };
-    if (socket.connected) joinRoom();
-    socket.on('connect', joinRoom);
-
-    const onSync = (data: {
-      participantCount: number;
-      responseCount: number;
-      startedAt: number | null;
-      currentQuestionId: string | null;
-    }) => {
-      setParticipantCount(data.participantCount);
-      setResponsesCount(data.responseCount);
-      if (data.startedAt) setQuestionStartedAt(data.startedAt);
-
-      // Reconnecting mid-quiz: put the stage back on the question the server
-      // still considers active.
-      if (data.currentQuestionId) {
-        const questions = eventRef.current?.questions;
-        if (Array.isArray(questions)) {
-          const idx = questions.findIndex((q: { id: string }) => q.id === data.currentQuestionId);
-          if (idx >= 0) setCurrentQuestionIndex(idx);
-        }
-      }
+    const onDisconnect = () => setConnected(false);
+    const onCounts = (data: Counts) => {
+      setPeople(data.participantCount);
+      setAnswers(data.responseCount);
+    };
+    const onSync = (data: Stage & Counts & { now: number }) => {
+      syncClock(data.now);
+      onCounts(data);
+      setStage({ questionId: data.questionId, startedAt: data.startedAt });
+      setSynced(true);
+    };
+    const onStarted = (data: Stage & Counts & { now: number }) => {
+      onSync(data);
+      setShowNote(false);
+      setSummary(null);
+      setShowFinal(false);
+    };
+    const onLocked = (data: { questionId: string }) => setStage({ questionId: data.questionId, startedAt: null });
+    const onEnded = () => {
+      setStage(nothing);
+      setShowFinal(true);
     };
 
-    const onParticipantCount = (data: { count: number }) => {
-      setParticipantCount(data.count);
-    };
-
-    const onResponseCount = (data: { count: number }) => {
-      setResponsesCount(data.count);
-    };
-
-    const onQuestionStarted = (data: { startedAt: number }) => {
-      setQuestionStartedAt(data.startedAt);
-      setResponsesCount(0);
-    };
-
+    socket.on('connect', join);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onDisconnect);
     socket.on('host:sync', onSync);
-    socket.on('host:participantCount', onParticipantCount);
-    socket.on('host:responseCount', onResponseCount);
-    socket.on('host:questionStarted', onQuestionStarted);
+    socket.on('host:questionStarted', onStarted);
+    socket.on('host:locked', onLocked);
+    socket.on('host:ended', onEnded);
+    socket.on('host:counts', onCounts);
+    connectSocket(localStorage.getItem('token'));
+    if (socket.connected) join();
 
     return () => {
-      socket.off('connect', joinRoom);
+      socket.off('connect', join);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onDisconnect);
       socket.off('host:sync', onSync);
-      socket.off('host:participantCount', onParticipantCount);
-      socket.off('host:responseCount', onResponseCount);
-      socket.off('host:questionStarted', onQuestionStarted);
+      socket.off('host:questionStarted', onStarted);
+      socket.off('host:locked', onLocked);
+      socket.off('host:ended', onEnded);
+      socket.off('host:counts', onCounts);
       socket.disconnect();
     };
   }, [id]);
 
-  const activeQuestion = event && currentQuestionIndex >= 0 ? event.questions[currentQuestionIndex] : null;
-
+  // The laptop must not dim the wall while the hall fills up.
   useEffect(() => {
-    if (!activeQuestion?.timeLimit || currentQuestionIndex < 0) {
-      setTimeLeft(null);
-      return;
-    }
-    const start = questionStartedAt ?? Date.now();
-    const tick = () => {
-      const remaining = Math.max(
-        0,
-        activeQuestion.timeLimit - Math.floor((Date.now() - start) / 1000)
-      );
-      setTimeLeft(remaining);
+    let lock: WakeLockSentinel | undefined;
+    const keepAwake = async () => {
+      if (document.visibilityState === 'visible') {
+        lock = await navigator.wakeLock?.request('screen').catch(() => undefined);
+      }
     };
-    tick();
-    const interval = setInterval(tick, 250);
-    return () => clearInterval(interval);
-  }, [activeQuestion?.id, activeQuestion?.timeLimit, questionStartedAt, currentQuestionIndex]);
+    void keepAwake();
+    document.addEventListener('visibilitychange', keepAwake);
+    return () => {
+      document.removeEventListener('visibilitychange', keepAwake);
+      void lock?.release();
+    };
+  }, []);
 
-  const handleNextQuestion = () => {
-    if (!event) return;
-    const nextIndex = currentQuestionIndex + 1;
-    if (nextIndex < event.questions.length) {
-      setCurrentQuestionIndex(nextIndex);
-      setResponsesCount(0);
-      setShowInfoModal(false);
-      setQuestionStartedAt(Date.now());
-      socket.emit('host:nextQuestion', id, event.questions[nextIndex].id);
+  // The controls fade away when the mouse rests, so the hall sees only the show.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const wake = () => {
+      setIdle(false);
+      clearTimeout(timer);
+      timer = setTimeout(() => setIdle(true), 4000);
+    };
+    wake();
+    window.addEventListener('pointermove', wake);
+    window.addEventListener('pointerdown', wake);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener('pointermove', wake);
+      window.removeEventListener('pointerdown', wake);
+    };
+  }, []);
+
+  const questions = event?.questions ?? [];
+  const index = questions.findIndex((q) => q.id === stage.questionId);
+  const question = questions[index] as Question | undefined;
+  const next = questions[index + 1] as Question | undefined;
+  const timeUp = useSecondsLeft(stage.startedAt, question?.timeLimit ?? null) === 0;
+  const phase = question ? (stage.startedAt && !timeUp ? 'open' : 'locked') : showFinal ? 'final' : 'lobby';
+
+  const run = async (action: string, ...args: unknown[]) => {
+    if (busy.current) return;
+    busy.current = true;
+    const { ok } = await ask(action, id, ...args);
+    if (!ok) {
+      toast.error('The server did not answer. Press again.');
+      // After a change of network the old line can look alive for most of a minute.
+      if (socket.connected) socket.disconnect().connect();
     }
+    // A clicker often sends two presses. The second must not skip what the first did.
+    setTimeout(() => (busy.current = false), ok ? 900 : 0);
   };
 
-  const handlePrevQuestion = () => {
-    if (!event || currentQuestionIndex <= 0) return;
-    const prevIndex = currentQuestionIndex - 1;
-    setCurrentQuestionIndex(prevIndex);
-    setResponsesCount(0);
-    setShowInfoModal(false);
-    setQuestionStartedAt(Date.now());
-    socket.emit('host:nextQuestion', id, event.questions[prevIndex].id);
+  // The clock may lock the answers just as a finger comes down to do the same.
+  useEffect(() => {
+    if (!timeUp) return;
+    busy.current = true;
+    const timer = setTimeout(() => (busy.current = false), 900);
+    return () => clearTimeout(timer);
+  }, [timeUp]);
+
+  const forward = () => {
+    if (phase === 'final') return;
+    if (phase === 'open') return void run('host:lockAnswers', question!.id);
+    if (next) return void run('host:nextQuestion', next.id);
+    if (phase === 'locked') return void run('host:endQuiz');
   };
-
-  const handleFinishAndViewSummary = async () => {
-    setConfirmModal({ isOpen: true, action: 'conclude' });
+  const back = () => {
+    if (index > 0) void run('host:lockAnswers', questions[index - 1].id);
   };
+  const fullscreen = () =>
+    void (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.());
 
-  const executeConclude = async () => {
-    await new Promise<void>((resolve) => {
-      socket.emit('host:endQuiz', id, () => resolve());
-      setTimeout(resolve, 2500);
-    });
+  // Presenter clickers send Page Down and Page Up, some send arrows.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]') || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      const onButton = (e.target as HTMLElement).closest?.('button, a');
+      if (['ArrowRight', 'PageDown'].includes(e.key) || (e.key === ' ' && !onButton)) forward();
+      else if (['ArrowLeft', 'PageUp'].includes(e.key)) back();
+      else if (e.key.toLowerCase() === 'f') fullscreen();
+      else if (e.key.toLowerCase() === 'r' && phase === 'final') void loadSummary();
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
-    try {
-      const res = await api.get(`/analytics/events/${id}/summary`);
-      setSummaryData(res.data);
-      setShowFinalSummary(true);
-    } catch (err) {
-      console.error('Failed to load summary analytics', err);
-      toast.error('Failed to load results summary.');
-    }
-  };
-
-  const handleEndQuiz = () => {
-    if (!showFinalSummary) {
-      setConfirmModal({ isOpen: true, action: 'exit' });
-      return;
-    }
-    executeExit();
-  };
-
-  const executeExit = () => {
-    if (!showFinalSummary) {
-      socket.emit('host:endQuiz', id);
-    }
-    navigate(`/dashboard`);
-  };
-
-  if (loading) {
+  if (event && questions.length === 0) {
     return (
-      <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex items-center justify-center font-serif text-lg italic">
-        Initializing live broadcast stage...
+      <div className="grid min-h-screen place-content-center justify-items-center gap-6 p-6 text-center">
+        <Backdrop />
+        <Emblem className="w-28" />
+        <h1 className="text-4xl">This event has no questions yet</h1>
+        <Link to={`/events/${id}`} className="btn btn-primary">
+          Add the first one
+        </Link>
       </div>
     );
   }
 
-  if (!event || !event.questions || event.questions.length === 0) {
-    return (
-      <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col items-center justify-center p-6 text-center space-y-4">
-        <p className="font-serif text-2xl">No questions configured for this event.</p>
-        <button
-          onClick={() => navigate(`/events/${id}`)}
-          className="px-6 py-3 rounded-2xl bg-[#06B6D4] text-white font-medium shadow-md"
-        >
-          Add Questions First
-        </button>
-      </div>
-    );
-  }
-
-  const isFinished = currentQuestionIndex >= event.questions.length - 1;
+  const photo = question && photoUrl(question);
+  const joinUrl = `${window.location.origin}/?code=${event?.roomCode}`;
+  // One size for all four answers, so none looks more important than another.
+  const optionSize = Math.min(...(question?.options ?? ['']).map((option) => fitText(option, 35.5, 6.6, 2.8)));
+  const forwardLabel =
+    phase === 'lobby' ? 'Start' : phase === 'open' ? 'Lock answers' : next ? 'Next question' : "The hall's result";
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#FFFFFF] text-[#0F172A] font-sans relative selection:bg-[#E0F2FE]">
-      {/* Header Bar */}
-      <header className="bg-[#FFFFFF] px-8 py-4 flex flex-col sm:flex-row justify-between items-center gap-4 border-b border-[#E0F2FE] shadow-sm">
-        <div className="flex items-center gap-4">
-          <img 
-            src={brandLogo} 
-            alt="Sahaj Spirit Logo" 
-            className="w-9 h-9 rounded-xl object-cover border border-[#E0F2FE]"
-          />
-          <div>
-            <h1 className="font-serif text-xl font-bold text-[#0F172A]">{event.title}</h1>
-            <div className="flex items-center gap-3 text-xs text-[#475569]">
-              <span className="flex items-center gap-1.5">
-                <Users className="w-3.5 h-3.5 text-[#06B6D4]" />
-                <span>{participantCount} Connected</span>
-              </span>
-              <span>•</span>
-              <span className="flex items-center gap-1.5">
-                <Radio className="w-3.5 h-3.5 text-emerald-500 animate-pulse" />
-                <span>Live Broadcast</span>
-              </span>
-            </div>
-          </div>
+    <div className={`stage ${idle ? 'cursor-none' : ''}`}>
+      <Backdrop />
+
+      <header className="relative flex shrink-0 items-center justify-between px-16 pt-6" style={{ height: u(8.4) }}>
+        <div className="flex min-w-0 items-center gap-5">
+          <Emblem className="!w-[calc(var(--u)*6)]" />
+          <p className="min-w-0 leading-tight">
+            <strong className="block font-serif font-semibold" style={{ fontSize: u(2) }}>Sahajometer</strong>
+            <span className="block truncate font-medium text-soft" style={{ fontSize: u(1.4), maxWidth: u(34) }}>
+              {event?.title}
+            </span>
+          </p>
         </div>
 
-        {/* PIN Badge */}
-        <div className="text-right flex items-center gap-4">
-          <div className="bg-[#F0F9FF] px-5 py-2 rounded-2xl border border-[#E0F2FE] text-center">
-            <span className="text-[10px] tracking-[0.2em] uppercase text-[#06B6D4] font-semibold block">
-              Join Code
-            </span>
-            <span className="font-mono text-3xl font-bold tracking-[0.2em] text-[#0F172A]">
-              {event.roomCode}
-            </span>
+        {question && (
+          <div className="absolute left-1/2 top-4 -translate-x-1/2 rounded-full shadow-card" style={{ fontSize: u(2.7) }}>
+            {phase === 'locked' ? (
+              <span className="counter rise !w-[calc(var(--u)*8.6)] text-cyan-deep" role="img" aria-label="Answers are locked">
+                <Lock strokeWidth={2.2} style={{ width: u(3.7), height: u(3.7) }} />
+              </span>
+            ) : stage.startedAt && question.timeLimit ? (
+              <Timer
+                key={stage.startedAt}
+                startedAt={stage.startedAt}
+                timeLimit={question.timeLimit}
+                className="!w-[calc(var(--u)*8.6)]"
+              />
+            ) : null}
           </div>
-        </div>
+        )}
+
+        {question && (
+          <p className="text-right font-medium leading-tight text-soft" style={{ fontSize: u(1.4) }}>
+            Join at {window.location.host}
+            <strong className="block font-bold tracking-[0.14em] text-ink" style={{ fontSize: u(2.3) }}>
+              {event?.roomCode}
+            </strong>
+          </p>
+        )}
+        {phase === 'final' && (
+          <p className="text-right font-medium text-soft" style={{ fontSize: u(1.4) }}>
+            <span className="block font-script font-bold leading-none text-orange-deep" style={{ fontSize: u(4.4) }}>
+              Sahaj Raho!
+            </span>
+            Follow @sahajspirit
+          </p>
+        )}
       </header>
 
-      {/* Stage Main View */}
-      <main className="flex-1 overflow-y-auto p-4 md:p-8 w-full flex flex-col">
-        <div className="max-w-5xl mx-auto w-full my-auto">
-          {showFinalSummary && summaryData ? (
-            <motion.div
-              initial={{ opacity: 0, scale: 0.98 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="text-left w-full"
-            >
-              <div className="w-full space-y-6">
-                <div className="flex flex-col md:flex-row items-center justify-between bg-white p-6 rounded-3xl border border-[#E0F2FE] shadow-sm">
-                  <h3 className="font-serif text-2xl md:text-3xl font-bold text-[#0F172A]">
-                    Overall Audience Sentiment
-                  </h3>
-                  <div className="mt-4 md:mt-0 flex items-center gap-3">
-                    <span className="text-sm font-semibold uppercase tracking-wider text-[#475569]">Total Participants:</span>
-                    <span className="text-lg font-bold text-[#06B6D4] bg-[#ECFEFF] px-4 py-1.5 rounded-full">
-                      {summaryData.totalParticipants}
-                    </span>
-                  </div>
-                </div>
-
-                <div className="mt-8">
-                  {(() => {
-                    const activeConfig = event?.concludeConfig || SAHAJOMETER_PRESET;
-                    const activeChartType = activeConfig.chartType || 'CUSTOM_GRID';
-                    const activeOptions = activeConfig.options || [];
-
-                    if (activeChartType === 'BAR_CHART') {
-                      return (
-                        <div className="flex flex-col gap-8 w-full max-w-4xl mx-auto p-8 rounded-3xl border border-slate-100 shadow-sm bg-white">
-                          {activeOptions.map((opt: any, idx: number) => {
-                            const pct = summaryData.collective?.percentages?.[idx] || 0;
-                            const count = summaryData.collective?.optionCounts?.[idx] || 0;
-                            return (
-                              <div key={idx} className="flex flex-col gap-3">
-                                <div className="flex justify-between items-end">
-                                  <div>
-                                    <div className="text-lg font-bold text-slate-800 flex items-center gap-2">
-                                      <span className="w-6 h-6 rounded flex items-center justify-center text-xs text-white" style={{ backgroundColor: opt.themeColor }}>{opt.letter}</span>
-                                      {opt.text}
-                                    </div>
-                                    <div className="text-xs font-bold tracking-wider mt-1" style={{ color: opt.themeColor }}>{opt.alert}</div>
-                                  </div>
-                                  <div className="text-right">
-                                    <div className="text-2xl font-black" style={{ color: opt.themeColor }}>{pct}%</div>
-                                    <div className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{count} votes</div>
-                                  </div>
-                                </div>
-                                <div className="h-8 w-full rounded-xl overflow-hidden bg-slate-100 flex items-center shadow-inner">
-                                  <motion.div initial={{ width: 0 }} animate={{ width: `${pct}%` }} transition={{ duration: 1, delay: idx * 0.1 }} className="h-full rounded-xl flex items-center justify-end px-4" style={{ backgroundColor: opt.themeColor }}>
-                                      <span className="text-xs font-bold text-white drop-shadow-sm">{pct > 5 ? `${pct}%` : ''}</span>
-                                  </motion.div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      );
-                    }
-
-                    if (activeChartType === 'PIE_CHART') {
-                      let cumulativePercent = 0;
-                      const gradientStops = activeOptions.map((opt: any, idx: number) => {
-                        const pct = summaryData.collective?.percentages?.[idx] || 0;
-                        const start = cumulativePercent;
-                        cumulativePercent += pct;
-                        return `${opt.themeColor} ${start}% ${cumulativePercent}%`;
-                      });
-                      
-                      const conicGradient = cumulativePercent > 0 ? `conic-gradient(${gradientStops.join(', ')})` : 'conic-gradient(#f1f5f9 0% 100%)';
-
-                      return (
-                        <div className="flex flex-col md:flex-row items-center justify-center gap-12 p-8 md:p-16 rounded-3xl border border-slate-100 shadow-sm bg-white">
-                          <motion.div 
-                            initial={{ scale: 0.8, opacity: 0 }} animate={{ scale: 1, opacity: 1 }} transition={{ duration: 0.8 }}
-                            className="w-64 h-64 md:w-80 md:h-80 rounded-full shadow-inner relative flex items-center justify-center" 
-                            style={{ background: conicGradient }}
-                          >
-                            <div className="w-1/2 h-1/2 bg-white rounded-full shadow-2xl flex items-center justify-center flex-col z-10">
-                              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">Total</span>
-                              <span className="text-4xl font-black text-slate-800">{summaryData.totalParticipants}</span>
-                            </div>
-                            <div className="absolute inset-0 rounded-full shadow-[inset_0_0_20px_rgba(0,0,0,0.1)] pointer-events-none"></div>
-                          </motion.div>
-                          
-                          <div className="flex flex-col gap-6 w-full max-w-sm">
-                            {activeOptions.map((opt: any, idx: number) => {
-                                const pct = summaryData.collective?.percentages?.[idx] || 0;
-                                const count = summaryData.collective?.optionCounts?.[idx] || 0;
-                                return (
-                                  <motion.div initial={{ x: 20, opacity: 0 }} animate={{ x: 0, opacity: 1 }} transition={{ delay: idx * 0.1 }} key={idx} className="flex items-start gap-4 p-4 rounded-2xl transition-colors hover:bg-slate-50 border border-transparent hover:border-slate-100">
-                                    <div className="w-6 h-6 rounded-full shadow-md flex-shrink-0 mt-1" style={{ backgroundColor: opt.themeColor }}></div>
-                                    <div className="flex-1">
-                                      <div className="flex justify-between items-center mb-1">
-                                        <div className="text-sm font-bold text-slate-800 flex items-center gap-2">Option {opt.letter} <span className="px-2 py-0.5 rounded text-[9px] uppercase tracking-wider text-white" style={{ backgroundColor: opt.themeColor }}>{opt.alert}</span></div>
-                                        <div className="text-sm font-black" style={{ color: opt.themeColor }}>{pct}%</div>
-                                      </div>
-                                      <div className="text-xs text-slate-500 font-medium">{opt.text}</div>
-                                      <div className="text-[10px] text-slate-400 mt-1">{count} votes</div>
-                                    </div>
-                                  </motion.div>
-                                );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    // Default to CUSTOM_GRID
-                    return (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                        {activeOptions.map((opt: any, idx: number) => {
-                          const pct = summaryData.collective?.percentages?.[idx] || 0;
-                          const count = summaryData.collective?.optionCounts?.[idx] || 0;
-
-                          return (
-                            <motion.div
-                              key={idx}
-                              initial={{ opacity: 0, y: 20 }}
-                              animate={{ opacity: 1, y: 0 }}
-                              transition={{ delay: idx * 0.1 }}
-                              className="relative overflow-hidden p-6 md:p-8 rounded-3xl border shadow-sm transition-transform hover:-translate-y-1"
-                              style={{ backgroundColor: `${opt.themeColor}10`, borderColor: `${opt.themeColor}33` }}
-                            >
-                              <div className="flex justify-between items-start mb-8">
-                                <div 
-                                  className="px-4 py-1.5 rounded-full border text-xs font-bold uppercase tracking-widest"
-                                  style={{ backgroundColor: '#ffffff', color: opt.themeColor, borderColor: `${opt.themeColor}4D` }}
-                                >
-                                  Option {opt.letter}
-                                </div>
-                                <div className="text-right" style={{ color: opt.themeColor }}>
-                                  <span className="text-4xl md:text-5xl font-bold block">{pct}%</span>
-                                  <span className="text-[10px] font-bold uppercase tracking-widest opacity-70">{count} votes</span>
-                                </div>
-                              </div>
-                              
-                              <h4 className="text-xl md:text-2xl font-serif italic font-medium mb-4 leading-snug" style={{ color: opt.themeColor }}>
-                                {opt.text}
-                              </h4>
-
-                              <div 
-                                className="inline-block px-3 py-1 mb-8 rounded text-[10px] font-bold tracking-[0.15em] shadow-sm text-white"
-                                style={{ backgroundColor: opt.themeColor }}
-                              >
-                                {opt.alert}
-                              </div>
-
-                              <div className="h-3 w-full rounded-full overflow-hidden" style={{ backgroundColor: `${opt.themeColor}33` }}>
-                                <motion.div 
-                                  initial={{ width: 0 }}
-                                  animate={{ width: `${pct}%` }}
-                                  transition={{ duration: 1.2, ease: "easeOut", delay: 0.4 + (idx * 0.1) }}
-                                  className="h-full rounded-full"
-                                  style={{ backgroundColor: opt.themeColor }}
-                                />
-                              </div>
-                            </motion.div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })()}
-                </div>
+      <main className="mx-auto flex min-h-0 w-full flex-1 flex-col px-16" style={{ maxWidth: u(112) }}>
+        {!event || !synced ? null : phase === 'lobby' ? (
+          <div className="flex flex-1 items-center justify-between gap-10">
+            <div className="grid justify-items-center">
+              <Gathering count={people} size={u(35.5)} />
+              <p className="flex items-baseline gap-4 font-serif leading-none" style={{ fontSize: u(2.4) }}>
+                <strong className="font-semibold tabular-nums text-cyan-deep" style={{ fontSize: u(4.4) }}>
+                  {number(people)}
+                </strong>
+                {people === 1 ? 'person is here' : 'people are here'}
+              </p>
+            </div>
+            <div className="grid justify-items-center text-center" style={{ width: u(44) }}>
+              <h1 className="leading-none" style={{ fontSize: u(4) }}>
+                Scan to <span className="accent swoosh inline-block">join</span>
+              </h1>
+              <div className="card mt-5 grid place-items-center" style={{ padding: u(2), borderRadius: u(2.4) }}>
+                {/* Medium correction and no logo inside: fewer, larger squares scan from the last row. */}
+                <QRCodeSVG value={joinUrl} level="M" fgColor="#14272B" style={{ width: u(20.5), height: u(20.5) }} />
               </div>
-            </motion.div>
-          ) : currentQuestionIndex === -1 ? (
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="space-y-8 text-center"
-            >
-              <div className="space-y-3">
-                <span className="text-xs font-semibold uppercase tracking-[0.25em] text-[#06B6D4]">
-                  Lobby Stage
-                </span>
-                <h2 className="font-serif text-4xl md:text-6xl font-bold text-[#0F172A]">
-                  Waiting for participants to join...
-                </h2>
-                
-                {!showQR ? (
-                  <div className="flex flex-col items-center gap-4 mt-4">
-                    <p className="text-base text-[#475569] max-w-lg mx-auto font-light">
-                      Ask your audience to go to the landing page and enter room PIN{' '}
-                      <span className="font-mono font-bold text-[#0F172A] bg-[#F0F9FF] px-2 py-0.5 rounded-md border border-[#E0F2FE]">
-                        {event.roomCode}
-                      </span>
-                    </p>
-                    <button
-                      onClick={() => setShowQR(true)}
-                      className="text-sm font-semibold text-[#06B6D4] flex items-center gap-2 hover:text-[#0891B2] transition-colors bg-[#ECFEFF] px-4 py-2 rounded-full"
-                    >
-                      <QrCode className="w-4 h-4" />
-                      Show QR Code
-                    </button>
-                  </div>
-                ) : (
-                  <motion.div 
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    className="flex flex-col items-center gap-4 mt-6 bg-[#FFFFFF] p-6 rounded-3xl border border-[#E0F2FE] shadow-sm max-w-xs mx-auto relative"
+              <p className="mt-4 font-medium text-soft" style={{ fontSize: u(1.7) }}>
+                or open <strong className="text-ink">{window.location.host}</strong> and type
+              </p>
+              <strong className="leading-none tracking-[0.18em]" style={{ fontSize: u(4.2), marginRight: '-0.18em', marginTop: u(0.7) }}>
+                {event.roomCode}
+              </strong>
+            </div>
+          </div>
+        ) : phase === 'final' ? (
+          <div className="flex flex-1 flex-col items-center">
+            <h1 className="shrink-0 text-center leading-none" style={{ fontSize: u(3.6) }}>
+              How <span className="accent">Sahaj</span> are we today?
+            </h1>
+            <div className="flex w-full min-h-0 flex-1 items-center">
+              {summary && <HallResult config={resolveConfig(event.concludeConfig)} tally={summary.collective} people={summary.totalParticipants} />}
+            </div>
+          </div>
+        ) : (
+          question && (
+            <div className="flex min-h-0 flex-1 flex-col" key={question.id}>
+              <div className="relative flex min-h-0 flex-1 items-center gap-12">
+                {!photo && (
+                  <span className="ghost-number absolute right-0 top-1/2 -translate-y-1/2" style={{ fontSize: u(22) }} aria-hidden="true">
+                    {String(index + 1).padStart(2, '0')}
+                  </span>
+                )}
+                <div className="rise relative min-w-0 flex-1">
+                  <p className="eyebrow">
+                    Question {index + 1} of {questions.length}
+                  </p>
+                  <h1
+                    className="mt-3"
+                    style={{
+                      fontSize: u(fitText(question.text, photo ? 54 : 84, 14.5, 5)),
+                      lineHeight: lineHeight(question.text, 1.14),
+                    }}
                   >
+                    {question.text}
+                  </h1>
+                  {question.description && (
                     <button
-                      onClick={() => setShowQR(false)}
-                      className="absolute top-4 right-4 text-[#94A3B8] hover:text-[#0F172A] transition-colors"
+                      type="button"
+                      onClick={() => setShowNote(true)}
+                      className="mt-3 inline-flex items-center gap-2 font-semibold text-cyan-deep"
+                      style={{ fontSize: u(1.5) }}
                     >
-                      <X className="w-5 h-5" />
+                      <Info style={{ width: u(1.8), height: u(1.8) }} /> More about this
                     </button>
-                    <span className="text-xs font-bold uppercase tracking-widest text-[#06B6D4]">Scan to Join</span>
-                    <div className="p-4 bg-white rounded-xl shadow-sm border border-[#F1F5F9]">
-                      <QRCodeSVG 
-                        value={`${window.location.origin}/?code=${event.roomCode}`} 
-                        size={180}
-                        fgColor="#0F172A"
-                        level="H"
-                      />
-                    </div>
-                    <span className="font-mono text-2xl font-bold tracking-[0.2em] text-[#0F172A]">
-                      {event.roomCode}
-                    </span>
-                  </motion.div>
+                  )}
+                </div>
+                {photo && (
+                  <img
+                    src={photo}
+                    alt=""
+                    className="rise shrink-0 border-white object-cover shadow-card"
+                    style={{ width: u(33), height: u(18.5), borderRadius: u(2), borderWidth: u(0.5) }}
+                  />
                 )}
               </div>
 
-              <div className="pt-4">
-                <button
-                  onClick={handleNextQuestion}
-                  className="px-10 py-5 rounded-2xl bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] font-serif text-2xl font-bold transition-all shadow-xl hover:shadow-2xl hover:scale-105 inline-flex items-center gap-3"
-                >
-                  <Play className="w-6 h-6 fill-current text-white" />
-                  <span>Begin Quiz Broadcast</span>
-                </button>
-              </div>
-            </motion.div>
-          ) : (
-            <motion.div
-              key={currentQuestionIndex}
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              className="space-y-8 text-left"
-            >
-              {/* Question Index & Live Response Count */}
-              <div className="flex items-center justify-between border-b border-[#E0F2FE] pb-4">
-                <span className="text-xs font-semibold uppercase tracking-[0.2em] text-[#06B6D4]">
-                  Question {currentQuestionIndex + 1} of {event.questions.length}
-                </span>
-
-                <div className="flex items-center gap-3">
-                  {timeLeft !== null && (
-                    <div className={`flex items-center gap-1.5 px-3 py-2 rounded-full border text-xs font-semibold ${
-                      timeLeft === 0
-                        ? 'bg-rose-50 border-rose-200 text-rose-600'
-                        : 'bg-[#FFF7ED] border-[#FFEDD5] text-[#EA580C]'
-                    }`}>
-                      <Clock className="w-3.5 h-3.5" />
-                      <span>{timeLeft === 0 ? 'Time up' : `${timeLeft}s`}</span>
-                    </div>
-                  )}
-                  <div className="flex items-center gap-2 bg-[#F0F9FF] px-4 py-2 rounded-full border border-[#E0F2FE] text-xs font-medium text-[#0F172A]">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                    <span>
-                      {responsesCount} / {participantCount} Submissions
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className={`flex flex-col ${activeQuestion?.image ? 'lg:flex-row lg:items-stretch gap-8 lg:gap-12' : 'gap-6'}`}>
-                {/* Left Side: Question & Image */}
-                <div className={`flex flex-col gap-6 text-left ${activeQuestion?.image ? 'lg:w-1/2' : 'w-full'}`}>
-                  {/* Title & Info */}
-                  <div className="flex items-start gap-4">
-                    <h2 className={`font-serif ${activeQuestion?.image ? 'text-3xl md:text-4xl' : 'text-4xl md:text-5xl'} font-bold text-[#0F172A] leading-tight`}>
-                      {activeQuestion?.text}
-                    </h2>
-                    {activeQuestion?.description && (
-                      <button
-                        onClick={() => setShowInfoModal(true)}
-                        className="p-2 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#06B6D4] rounded-full transition-colors flex-shrink-0 mt-2"
-                      >
-                        <Info className="w-6 h-6" />
-                      </button>
-                    )}
-                  </div>
-
-                  {/* Image */}
-                  {activeQuestion?.image && (
-                    <div className="flex-1 flex justify-center items-center bg-[#F8FAFC] rounded-3xl border border-[#E0F2FE] p-4 overflow-hidden relative min-h-[250px]">
-                      <img src={getImageSrc(activeQuestion.image)} alt="Question Context" className="max-h-[35vh] lg:max-h-[50vh] object-contain rounded-2xl shadow-sm w-full" />
-                    </div>
-                  )}
-                </div>
-
-                {/* Right Side / Bottom: Options Cards */}
-                <div className={`grid grid-cols-1 ${activeQuestion?.image ? 'lg:w-1/2 flex flex-col justify-center gap-4' : 'md:grid-cols-2 gap-4'}`}>
-                  {activeQuestion?.options.map((opt: string, idx: number) => (
-                    <div
-                      key={idx}
-                      className={`bg-[#FFFFFF] border border-[#E0F2FE] rounded-2xl p-5 flex items-center gap-4 transition-all hover:border-[#06B6D4] hover:bg-[#F0F9FF] shadow-sm text-left ${activeQuestion?.image ? 'flex-1' : ''}`}
+              <ul className="grid shrink-0 grid-cols-2 gap-6">
+                {question.options.map((option, i) => (
+                  <li key={i} className="stage-option rise" style={{ animationDelay: `${150 + i * 90}ms` }}>
+                    <span className="letter">{LETTERS[i]}</span>
+                    <span
+                      className="min-w-0 flex-1 font-medium"
+                      style={{ fontSize: u(optionSize), lineHeight: lineHeight(option, 1.18) }}
                     >
-                      <span className="w-10 h-10 rounded-xl bg-[#ECFEFF] text-[#06B6D4] font-serif text-lg font-bold flex items-center justify-center flex-shrink-0 border border-[#E0F2FE]">
-                        {['A', 'B', 'C', 'D'][idx]}
-                      </span>
-                      <span className="text-lg font-medium text-[#0F172A]">{opt}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </motion.div>
-          )}
-        </div>
+                      {option}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
+        )}
       </main>
 
-      {/* Control Footer */}
-      <footer className="bg-[#FFFFFF] px-8 py-5 flex justify-between items-center border-t border-[#E0F2FE] shadow-sm">
-        <button
-          onClick={handleEndQuiz}
-          className="px-5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-600 text-xs font-semibold transition-all flex items-center gap-2 border border-rose-200"
-        >
-          <Square className="w-3.5 h-3.5 fill-current" />
-          <span>{showFinalSummary ? 'Exit Cockpit' : 'End Live Quiz'}</span>
-        </button>
-
-        {!showFinalSummary && currentQuestionIndex !== -1 && (
-          <div className="flex items-center gap-3">
-            <button
-              onClick={handlePrevQuestion}
-              disabled={currentQuestionIndex === 0}
-              className="px-5 py-2.5 rounded-xl bg-[#FFFFFF] hover:bg-[#F0F9FF] border border-[#E0F2FE] text-[#475569] text-xs font-semibold transition-all disabled:opacity-30 disabled:cursor-not-allowed flex items-center gap-1.5"
-            >
-              <ChevronLeft className="w-4 h-4" />
-              <span>Previous</span>
-            </button>
-
-            {isFinished ? (
-              <button
-                onClick={handleFinishAndViewSummary}
-                className="px-7 py-3 rounded-2xl bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] font-semibold text-sm transition-all shadow-md flex items-center gap-2"
-              >
-                <span>Conclude & Show Results</span>
-                <BarChart3 className="w-4 h-4" />
-              </button>
-            ) : (
-              <button
-                onClick={handleNextQuestion}
-                className="px-7 py-3 rounded-2xl bg-[#06B6D4] text-[#FFFFFF] hover:bg-[#0891B2] font-semibold text-sm transition-all shadow-md flex items-center gap-2"
-              >
-                <span>Next Question</span>
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            )}
-          </div>
+      <footer className="relative flex shrink-0 items-center px-16" style={{ height: u(phase === 'final' ? 2.6 : 6) }}>
+        {/* No number here while people answer, or the hall starts to follow the hall. */}
+        {phase !== 'final' && (
+          <p className="font-medium text-soft" style={{ fontSize: u(1.7) }}>
+            {phase === 'open' ? 'Answer on your phone' : phase === 'locked' ? 'Answers are locked' : 'Follow @sahajspirit'}
+          </p>
         )}
+
+        <div className={`dock absolute bottom-3 right-16 flex items-center gap-3 rounded-full bg-white p-2 shadow-card ${idle ? 'is-idle' : ''}`}>
+          {!connected && <span className="px-4 font-semibold text-orange-deep">Reconnecting</span>}
+          {/* So the host knows when to lock. It fades with the controls and goes with the lock. */}
+          {phase === 'open' && connected && (
+            <span className="pl-4 pr-2 font-medium tabular-nums text-soft">
+              {number(answers)} of {number(people)} answered
+            </span>
+          )}
+          <button type="button" className="btn btn-quiet btn-icon" onClick={() => (phase === 'lobby' || phase === 'final' ? navigate(`/events/${id}`) : setLeaving(true))} aria-label="Leave the big screen" title="Leave">
+            <X />
+          </button>
+          <button type="button" className="btn btn-quiet btn-icon" onClick={fullscreen} aria-label="Full screen" title="Full screen (F)">
+            <Maximize />
+          </button>
+          {phase === 'locked' && (
+            <button type="button" className="btn btn-quiet btn-icon" onClick={() => void run('host:nextQuestion', question!.id)} aria-label="Open the answers again" title="Open the answers again">
+              <RotateCcw />
+            </button>
+          )}
+          {index > 0 && (
+            <button type="button" className="btn btn-quiet btn-icon" onClick={back} aria-label="Previous question" title="Previous question (Page Up)">
+              <ChevronLeft />
+            </button>
+          )}
+          {phase !== 'final' && (
+            <button type="button" className="btn btn-primary" onClick={forward} title="Page Down, right arrow or space">
+              {forwardLabel} <ChevronRight />
+            </button>
+          )}
+        </div>
       </footer>
 
-      <ConfirmModal
-        isOpen={confirmModal.isOpen}
-        title={confirmModal.action === 'conclude' ? 'Conclude Quiz' : 'Exit Broadcast'}
-        message={
-          confirmModal.action === 'conclude'
-            ? 'Are you sure you want to conclude the live quiz and display final analytics?'
-            : 'Are you sure you want to exit the broadcast?'
-        }
-        icon={confirmModal.action === 'conclude' ? <Award className="w-7 h-7" /> : <LogOut className="w-7 h-7" />}
-        onConfirm={() => {
-          if (confirmModal.action === 'conclude') executeConclude();
-          else if (confirmModal.action === 'exit') executeExit();
-        }}
-        onCancel={() => setConfirmModal({ isOpen: false, action: null })}
-        isDestructive={confirmModal.action === 'exit'}
-      />
-
-      {showInfoModal && (
-        <div className="fixed inset-0 bg-[#0F172A]/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.95 }}
-            className="bg-white rounded-3xl p-8 max-w-lg w-full shadow-xl relative"
-          >
-            <button
-              onClick={() => setShowInfoModal(false)}
-              className="absolute top-4 right-4 p-2 text-[#94A3B8] hover:text-[#0F172A] transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-full bg-[#ECFEFF] flex items-center justify-center text-[#06B6D4]">
-                <Info className="w-5 h-5" />
-              </div>
-              <h3 className="font-serif text-2xl font-bold text-[#0F172A]">Additional Information</h3>
-            </div>
-            <p className="text-[#475569] leading-relaxed text-lg whitespace-pre-wrap">
-              {activeQuestion?.description}
-            </p>
-            <button
-              onClick={() => setShowInfoModal(false)}
-              className="mt-8 w-full py-3 bg-[#06B6D4] hover:bg-[#0891B2] text-white rounded-xl font-semibold transition-colors"
-            >
-              Close
-            </button>
-          </motion.div>
-        </div>
+      {showNote && question?.description && (
+        <Modal title="More about this" onClose={() => setShowNote(false)} wide>
+          <p className="whitespace-pre-wrap text-2xl leading-relaxed">{question.description}</p>
+        </Modal>
       )}
+      <ConfirmModal
+        isOpen={leaving}
+        title="End the quiz now?"
+        message="Every phone moves on to its own result. Answers given so far are kept."
+        confirmText="End the quiz"
+        onConfirm={() => void run('host:endQuiz')}
+        onCancel={() => setLeaving(false)}
+      />
     </div>
   );
-};
-
-export default HostLive;
+}

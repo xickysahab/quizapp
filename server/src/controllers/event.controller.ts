@@ -1,10 +1,17 @@
 import { Response } from 'express';
+import type { Server } from 'socket.io';
 import prisma from '../config/prisma';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { generateRoomCode } from '../utils/roomCode';
 import { logActivity } from '../utils/logger';
 import { canManage, findUser } from '../utils/eventAccess';
-import { endLiveEvent } from '../utils/liveState';
+import { syncHosts } from '../socket';
+import { photoSizes } from '../utils/questionPhoto';
+
+/** Phones that are still open hold an identity that no longer exists. Send them back to join. */
+function sendPhonesBack(req: AuthRequest, eventId: string, message: string): void {
+  (req.app.get('io') as Server).to(`event-${eventId}`).emit('participant:rejected', { message });
+}
 
 export const createEvent = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -96,6 +103,7 @@ export const getEventById = async (req: AuthRequest, res: Response): Promise<voi
       include: {
         questions: {
           orderBy: { order: 'asc' },
+          omit: { image: true },
         },
         _count: {
           select: { participants: true },
@@ -108,7 +116,13 @@ export const getEventById = async (req: AuthRequest, res: Response): Promise<voi
       return;
     }
 
-    res.status(200).json({ event });
+    const photos = await photoSizes(id);
+    res.status(200).json({
+      event: {
+        ...event,
+        questions: event.questions.map((q) => ({ ...q, photo: photos.get(q.id) ?? null })),
+      },
+    });
   } catch (error) {
     console.error('Get event by ID error:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -129,7 +143,7 @@ export const deleteEvent = async (req: AuthRequest, res: Response): Promise<void
       data: { currentQuestionId: null },
     });
     await prisma.event.delete({ where: { id } });
-    await endLiveEvent(id);
+    sendPhonesBack(req, id, 'This event has been removed.');
     await logActivity(req.user?.userId, 'DELETE_EVENT', 'Event', id, { title: event.title });
 
     res.status(200).json({ message: 'Event deleted successfully' });
@@ -177,7 +191,8 @@ export const clearEventData = async (req: AuthRequest, res: Response): Promise<v
       where: { id },
       data: { isLive: false, currentQuestionId: null, currentQuestionStartedAt: null },
     });
-    await endLiveEvent(id);
+    sendPhonesBack(req, id, 'The host has started over. Please join again.');
+    await syncHosts(req.app.get('io'), `host-${id}`, id);
 
     await logActivity(req.user?.userId, 'CLEAR_EVENT_DATA', 'Event', id, { title: event.title });
 

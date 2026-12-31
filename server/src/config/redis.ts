@@ -2,7 +2,7 @@ import Redis, { RedisOptions } from 'ioredis';
 
 const url = process.env.REDIS_URL;
 
-/** Redis is optional: without REDIS_URL the server runs single-instance on in-process state. */
+/** Redis is optional. Without REDIS_URL there can be only one instance. */
 export const redisEnabled = Boolean(url);
 
 const options: RedisOptions = {

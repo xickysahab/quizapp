@@ -1,177 +1,108 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import api from '../services/api';
-import Navbar from '../components/Navbar';
-import Footer from '../components/Footer';
-import { ArrowLeft, Server, FileText, Settings, Trash2, Edit2, Play, Search } from 'lucide-react';
-import { format } from 'date-fns';
+import axios from 'axios';
+import toast from 'react-hot-toast';
+import api, { messageOf } from '../services/api';
+import Page from '../components/Page';
 
 interface Log {
   id: string;
   action: string;
-  resource: string;
-  resourceId: string;
-  details: any;
+  details: { title?: string; text?: string } | null;
   createdAt: string;
-  user: {
-    name: string;
-    email: string;
-    role: string;
-  };
+  user: { name: string; email: string };
 }
 
-const ActivityLogs: React.FC = () => {
+const words: Record<string, string> = {
+  LOGIN: 'signed in',
+  CREATE_EVENT: 'created the event',
+  DELETE_EVENT: 'deleted the event',
+  UPDATE_EVENT_CONFIG: 'changed the final result of',
+  CLEAR_EVENT_DATA: 'cleared the people and answers of',
+  ADD_QUESTION: 'added the question',
+  UPDATE_QUESTION: 'edited the question',
+  DELETE_QUESTION: 'deleted the question',
+};
+const removes = (action: string) => /DELETE|CLEAR/.test(action);
+
+const day = new Intl.DateTimeFormat('en-IN', { weekday: 'long', day: 'numeric', month: 'long' });
+const time = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit' });
+
+export default function ActivityLogs() {
   const navigate = useNavigate();
-  const [logs, setLogs] = useState<Log[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [logs, setLogs] = useState<Log[] | null>(null);
   const [search, setSearch] = useState('');
 
   useEffect(() => {
-    fetchLogs();
-  }, []);
+    api
+      .get('/logs')
+      .then(({ data }) => setLogs(data.logs))
+      .catch((error) => {
+        if (axios.isAxiosError(error) && error.response?.status === 403) navigate('/dashboard');
+        else {
+          setLogs([]);
+          toast.error(messageOf(error, 'The activity did not load. Check your internet and reload.'));
+        }
+      });
+  }, [navigate]);
 
-  const fetchLogs = async () => {
-    try {
-      const response = await api.get('/logs');
-      setLogs(response.data.logs);
-    } catch (error: any) {
-      console.error('Failed to fetch logs', error);
-      if (error.response?.status === 403) {
-        navigate('/dashboard');
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const getActionIcon = (action: string) => {
-    if (action.includes('CREATE') || action.includes('ADD')) return <Play className="w-4 h-4 text-[#06B6D4]" />;
-    if (action.includes('DELETE') || action.includes('CLEAR')) return <Trash2 className="w-4 h-4 text-rose-500" />;
-    if (action.includes('UPDATE') || action.includes('EDIT')) return <Edit2 className="w-4 h-4 text-[#F97316]" />;
-    return <Server className="w-4 h-4 text-[#94A3B8]" />;
-  };
-
-  const getActionBadge = (action: string) => {
-    const baseClasses = "px-2.5 py-1 text-[11px] font-bold rounded-md tracking-wide";
-    if (action.includes('CREATE') || action.includes('ADD')) return `${baseClasses} bg-[#F0F9FF] text-[#06B6D4]`;
-    if (action.includes('DELETE') || action.includes('CLEAR')) return `${baseClasses} bg-rose-50 text-rose-600`;
-    if (action.includes('UPDATE') || action.includes('EDIT')) return `${baseClasses} bg-[#FFF7ED] text-[#F97316]`;
-    return `${baseClasses} bg-[#F8FAFC] text-[#64748B]`;
-  };
-
-  const filteredLogs = logs.filter(log => 
-    log.action.toLowerCase().includes(search.toLowerCase()) || 
-    log.user.name.toLowerCase().includes(search.toLowerCase()) ||
-    (log.details?.title && log.details.title.toLowerCase().includes(search.toLowerCase())) ||
-    (log.details?.text && log.details.text.toLowerCase().includes(search.toLowerCase()))
+  const needle = search.trim().toLowerCase();
+  const shown = logs?.filter((log) =>
+    `${log.user.name} ${words[log.action] ?? log.action} ${log.details?.title ?? ''} ${log.details?.text ?? ''}`
+      .toLowerCase()
+      .includes(needle)
   );
+  const days = new Map<string, Log[]>();
+  shown?.forEach((log) => {
+    const key = day.format(new Date(log.createdAt));
+    days.set(key, [...(days.get(key) ?? []), log]);
+  });
 
   return (
-    <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col font-sans relative selection:bg-[#E0F2FE]">
-      <Navbar />
-      
-      <main className="flex-grow container mx-auto px-4 pt-32 pb-12 md:pb-24 max-w-6xl">
-        <div className="flex items-center gap-4 mb-8">
-          <button
-            onClick={() => navigate('/dashboard')}
-            className="p-2.5 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#06B6D4] rounded-xl transition-all border border-[#E0F2FE]"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div>
-            <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#06B6D4]">
-              System Records
-            </span>
-            <h1 className="text-4xl font-serif font-bold text-[#0F172A] flex items-center gap-3 mt-1">
-              <FileText className="w-8 h-8 text-[#06B6D4]" />
-              Audit Logs
-            </h1>
-            <p className="text-sm text-[#475569] mt-1">Track platform activities and administrative actions</p>
-          </div>
-        </div>
+    <Page className="!max-w-3xl">
+      <p className="eyebrow">Activity</p>
+      <h1 className="mt-3 text-4xl leading-tight sm:text-5xl">Who changed what</h1>
+      <label className="mt-8 block">
+        <span className="sr-only">Search the activity</span>
+        <input
+          type="search"
+          className="input !rounded-full !px-6"
+          placeholder="Name, event or question"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+        />
+      </label>
 
-        <div className="bg-[#FFFFFF] rounded-3xl shadow-lux border border-[#E0F2FE] overflow-hidden">
-          {/* Search Header */}
-          <div className="p-4 border-b border-[#E0F2FE] bg-[#F8FAFC] flex items-center justify-between">
-            <div className="relative max-w-md w-full">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-[#94A3B8]" />
-              <input 
-                type="text" 
-                placeholder="Search by action, user, or details..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full pl-10 pr-4 py-2.5 border border-[#E0F2FE] rounded-2xl text-sm focus:outline-none focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] transition-all bg-[#FFFFFF] text-[#0F172A]"
-              />
-            </div>
-            <div className="text-sm text-[#475569] font-medium font-mono bg-[#FFFFFF] px-3 py-1 rounded-full border border-[#E0F2FE]">
-              Total records: {filteredLogs.length}
-            </div>
-          </div>
-
-          {/* Table */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-sm text-[#475569]">
-              <thead className="text-[10px] uppercase tracking-wider bg-[#F0F9FF] text-[#06B6D4] font-semibold border-b border-[#E0F2FE]">
-                <tr>
-                  <th className="px-6 py-4">Timestamp</th>
-                  <th className="px-6 py-4">User</th>
-                  <th className="px-6 py-4">Action</th>
-                  <th className="px-6 py-4">Resource</th>
-                  <th className="px-6 py-4">Details</th>
-                </tr>
-              </thead>
-              <tbody>
-                {loading ? (
-                  <tr>
-                    <td colSpan={5} className="text-center py-12">
-                      <div className="flex flex-col items-center gap-3 text-slate-400">
-                        <Settings className="w-8 h-8 animate-spin" />
-                        <span>Loading logs...</span>
-                      </div>
-                    </td>
-                  </tr>
-                ) : filteredLogs.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="text-center py-12 text-[#64748B] bg-[#FFFFFF]">
-                      No logs found.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredLogs.map((log) => (
-                    <tr key={log.id} className="border-b border-[#E0F2FE] hover:bg-[#F0F9FF]/50 transition-colors">
-                      <td className="px-6 py-4 font-mono text-xs whitespace-nowrap">
-                        {format(new Date(log.createdAt), 'MMM dd, yyyy HH:mm:ss')}
-                      </td>
-                      <td className="px-6 py-4">
-                        <div className="font-medium text-[#0F172A]">{log.user.name}</div>
-                        <div className="text-xs text-[#64748B]">{log.user.email}</div>
-                      </td>
-                      <td className="px-6 py-4">
-                        <div className="flex items-center gap-2">
-                          {getActionIcon(log.action)}
-                          <span className={getActionBadge(log.action)}>{log.action}</span>
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 font-medium text-[#334155]">
-                        {log.resource}
-                      </td>
-                      <td className="px-6 py-4">
-                        <pre className="text-xs bg-[#F8FAFC] p-2.5 rounded-xl border border-[#E2E8F0] overflow-x-auto max-w-xs text-[#475569]">
-                          {log.details ? JSON.stringify(log.details, null, 2) : 'No details'}
-                        </pre>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </main>
-
-      <Footer />
-    </div>
+      {!shown ? (
+        <p className="py-16 text-center font-serif text-2xl italic text-cyan-deep">Opening the activity</p>
+      ) : shown.length === 0 ? (
+        <p className="card mt-8 px-6 py-14 text-center text-lg text-soft">
+          {needle ? 'Nothing matches that.' : 'Nothing has happened yet.'}
+        </p>
+      ) : (
+        [...days].map(([label, entries]) => (
+          <section key={label} className="mt-10">
+            <h2 className="text-2xl">{label}</h2>
+            <ol className="card mt-4 divide-y divide-line px-5 sm:px-7">
+              {entries.map((log) => (
+                <li key={log.id} className="grid grid-cols-[auto_1fr] items-baseline gap-x-4 py-4 sm:grid-cols-[auto_1fr_auto]">
+                  <span
+                    className={`h-2.5 w-2.5 rounded-full ${removes(log.action) ? 'bg-danger' : 'bg-cyan'}`}
+                    aria-hidden="true"
+                  />
+                  <p className="min-w-0 break-words">
+                    <strong className="font-semibold">{log.user.name}</strong> {words[log.action] ?? log.action.toLowerCase().replaceAll('_', ' ')}{' '}
+                    <span className="font-medium text-cyan-deep">{log.details?.title ?? log.details?.text}</span>
+                  </p>
+                  <time className="col-start-2 text-soft sm:col-start-3" dateTime={log.createdAt}>
+                    {time.format(new Date(log.createdAt))}
+                  </time>
+                </li>
+              ))}
+            </ol>
+          </section>
+        ))
+      )}
+    </Page>
   );
-};
-
-export default ActivityLogs;
+}

@@ -1,349 +1,248 @@
-import React, { useEffect, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import api from '../services/api';
-import Navbar from '../components/Navbar';
-import Footer from '../components/Footer';
-import { ArrowLeft, Plus, Edit2, Trash2, Play, Clock, Download, CheckCircle, HelpCircle, Settings, Eraser } from 'lucide-react';
-import QuestionForm from '../components/QuestionForm';
-import ConcludeSettingsModal from '../components/ConcludeSettingsModal';
+import { useCallback, useEffect, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, Clock, Download, Eraser, Gauge, Pencil, Play, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { QRCodeSVG } from 'qrcode.react';
 import toast from 'react-hot-toast';
-import { motion, AnimatePresence } from 'framer-motion';
+import api, { messageOf } from '../services/api';
+import { photoUrl } from '../lib/live';
+import { LETTERS, resolveConfig } from '../lib/resultConfig';
+import type { Question, QuizEvent, ResultConfig } from '../types';
+import ConcludeSettingsModal from '../components/ConcludeSettingsModal';
 import ConfirmModal from '../components/ConfirmModal';
+import Page from '../components/Page';
+import QuestionForm from '../components/QuestionForm';
+import type { QuestionInput } from '../components/QuestionForm';
 
-const EventDetails: React.FC = () => {
+// Photos saved before the form shrank them can be megabytes, times every phone.
+const HEAVY_PHOTO = 500_000;
+
+export default function EventDetails() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [event, setEvent] = useState<QuizEvent | null>(null);
+  const [editing, setEditing] = useState<Question | 'new' | null>(null);
+  const [styling, setStyling] = useState(false);
+  const [removing, setRemoving] = useState<Question | null>(null);
+  const [clearing, setClearing] = useState(false);
 
-  const [event, setEvent] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [isModalOpen, setIsModalOpen] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [editingQuestion, setEditingQuestion] = useState<any>(null);
-  const [deleteModal, setDeleteModal] = useState<{isOpen: boolean, questionId: string | null}>({ isOpen: false, questionId: null });
-  const [clearDataModal, setClearDataModal] = useState(false);
+  const load = useCallback(
+    () =>
+      api
+        .get(`/events/${id}`)
+        .then(({ data }) => setEvent(data.event))
+        .catch(() => navigate('/dashboard')),
+    [id, navigate]
+  );
 
   useEffect(() => {
-    fetchEventDetails();
-  }, [id]);
+    void load();
+  }, [load]);
 
-  const fetchEventDetails = async () => {
+  const saveQuestion = async (input: QuestionInput) => {
+    if (editing === 'new') await api.post('/questions', { ...input, eventId: id });
+    else if (editing) await api.put(`/questions/${editing.id}`, input);
+    await load();
+  };
+
+  const attempt = async (work: () => Promise<unknown>, done: string, failed: string) => {
     try {
-      const response = await api.get(`/events/${id}`);
-      setEvent(response.data.event);
+      await work();
+      toast.success(done);
+      await load();
     } catch (error) {
-      console.error('Failed to fetch event details', error);
-      navigate('/dashboard');
-    } finally {
-      setLoading(false);
+      toast.error(messageOf(error, failed));
     }
   };
 
-  const handleAddQuestion = async (data: any) => {
-    await api.post('/questions', { ...data, eventId: id });
-    fetchEventDetails();
+  const saveConfig = async (concludeConfig: ResultConfig) => {
+    await attempt(
+      () => api.put(`/events/${id}/config`, { concludeConfig }).then(() => setStyling(false)),
+      'Final result saved',
+      'The final result was not saved. Please try again.'
+    );
   };
 
-  const handleEditQuestion = async (data: any) => {
-    await api.put(`/questions/${editingQuestion.id}`, data);
-    fetchEventDetails();
-  };
-
-  const handleSaveConfig = async (config: any) => {
+  const download = async () => {
     try {
-      await api.put(`/events/${id}/config`, { concludeConfig: config });
-      toast.success('Results configuration saved successfully');
-      fetchEventDetails();
-    } catch (error) {
-      console.error('Failed to save config', error);
-      toast.error('Failed to save configuration');
+      const { data } = await api.get(`/analytics/events/${id}/export`, { responseType: 'blob' });
+      const url = URL.createObjectURL(data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${event?.title.replace(/\s+/g, '_')}_Sahajometer.csv`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      toast.error('The report did not download. Please try again.');
     }
   };
 
-  const handleClearData = async () => {
-    try {
-      await api.delete(`/events/${id}/clear-data`);
-      toast.success('Participants data cleared successfully');
-      setClearDataModal(false);
-      fetchEventDetails();
-    } catch (error: any) {
-      console.error('Failed to clear data', error);
-      toast.error(error.response?.data?.message || 'Failed to clear participants data');
-      setClearDataModal(false);
-    }
-  };
-
-  const handleDeleteQuestion = (questionId: string) => {
-    setDeleteModal({ isOpen: true, questionId });
-  };
-
-  const executeDelete = async () => {
-    if (!deleteModal.questionId) return;
-    try {
-      await api.delete(`/questions/${deleteModal.questionId}`);
-      setDeleteModal({ isOpen: false, questionId: null });
-      fetchEventDetails();
-    } catch (error) {
-      console.error('Failed to delete question', error);
-    }
-  };
-
-  const openAddModal = () => {
-    setEditingQuestion(null);
-    setIsModalOpen(true);
-  };
-
-  const openEditModal = (q: any) => {
-    setEditingQuestion(q);
-    setIsModalOpen(true);
-  };
-
-  if (loading) {
+  if (!event) {
     return (
-      <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex items-center justify-center font-serif text-lg italic">
-        Loading event details...
-      </div>
+      <Page>
+        <p className="py-24 text-center font-serif text-2xl italic text-cyan-deep">Opening your event</p>
+      </Page>
     );
   }
 
-  if (!event) return null;
+  const people = event._count.participants;
+  const { options: states } = resolveConfig(event.concludeConfig);
+  const joinUrl = `${window.location.origin}/?code=${event.roomCode}`;
 
   return (
-    <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col font-sans relative selection:bg-[#E0F2FE]">
-      <Navbar />
+    <Page>
+      <Link to="/dashboard" className="-ml-2 inline-flex min-h-11 items-center gap-2 px-2 font-semibold text-cyan-deep">
+        <ArrowLeft className="h-5 w-5" /> All events
+      </Link>
 
-      <main className="flex-1 pt-32 pb-24 px-6 md:px-12 max-w-5xl mx-auto w-full">
-        {/* Back Button */}
-        <button
-          onClick={() => navigate('/dashboard')}
-          className="inline-flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#475569] hover:text-[#0F172A] mb-8 transition-colors group"
-        >
-          <ArrowLeft className="w-4 h-4 group-hover:-translate-x-1 transition-transform" />
-          <span>Back to Dashboard</span>
-        </button>
-
-        {/* Event Header Banner Card */}
-        <div className="bg-[#FFFFFF] rounded-3xl p-8 md:p-10 shadow-lux border border-[#E0F2FE] mb-12 flex flex-col md:flex-row md:items-center justify-between gap-8">
-          <div className="space-y-3 max-w-xl">
-            <div className="flex items-center gap-3 flex-wrap">
-              <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#06B6D4]">
-                Event Studio
-              </span>
-              <span className="px-3 py-1 rounded-full bg-[#FFFFFF] border border-[#E0F2FE] text-xs font-mono font-bold text-[#0F172A]">
-                PIN: {event.roomCode}
-              </span>
-            </div>
-            <h1 className="font-serif text-4xl md:text-5xl font-bold text-[#0F172A]">
-              {event.title}
-            </h1>
-            <p className="text-sm text-[#475569] leading-relaxed">
-              Share the PIN code <span className="font-mono font-bold text-[#0F172A] bg-[#FFFFFF] px-2 py-0.5 rounded-md border border-[#E0F2FE]">{event.roomCode}</span> with your participants to join live.
-            </p>
-          </div>
-
-          {/* Action CTAs */}
-          <div className="flex flex-col sm:flex-row md:flex-col gap-3 min-w-[220px]">
-            <button
-              onClick={() => navigate(`/host/live/${id}`)}
-              className="bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] px-6 py-4 rounded-2xl font-medium text-sm transition-all shadow-md hover:shadow-lg flex items-center justify-center gap-2.5 group"
-            >
-              <Play className="w-4 h-4 text-[#06B6D4] fill-[#06B6D4] group-hover:scale-110 transition-transform" />
-              <span>Broadcast Live Quiz</span>
-            </button>
-
-            <button
-              onClick={async () => {
-                try {
-                  const response = await api.get(`/analytics/events/${id}/export`, { responseType: 'blob' });
-                  const url = window.URL.createObjectURL(new Blob([response.data]));
-                  const link = document.createElement('a');
-                  link.href = url;
-                  link.setAttribute('download', `${event.title.replace(/\s+/g, '_')}_Analytics.csv`);
-                  document.body.appendChild(link);
-                  link.click();
-                  link.parentNode?.removeChild(link);
-                } catch (error: any) {
-                  console.error('Download error:', error);
-                  toast.error(error.response?.data?.message || 'Failed to download analytics report');
-                }
-              }}
-              className="bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#334155] px-6 py-3 rounded-2xl text-xs font-semibold transition-all flex items-center justify-center gap-2 border border-[#E0F2FE]"
-            >
-              <Download className="w-3.5 h-3.5 text-[#06B6D4]" />
-              <span>Export CSV Report</span>
-            </button>
-            <button
-              onClick={() => setIsSettingsOpen(true)}
-              className="bg-[#FFFFFF] border border-[#E0F2FE] text-[#0F172A] hover:bg-[#F8FAFC] px-6 py-3 rounded-2xl font-medium text-xs transition-all flex items-center justify-center gap-2 group"
-            >
-              <Settings className="w-3.5 h-3.5 text-[#475569] group-hover:rotate-45 transition-transform duration-300" />
-              <span>Customize Results UI</span>
-            </button>
-            <button
-              onClick={() => setClearDataModal(true)}
-              className="bg-[#FEF2F2] border border-[#FEE2E2] text-[#B91C1C] hover:bg-[#FEE2E2] px-6 py-3 rounded-2xl font-medium text-xs transition-all flex items-center justify-center gap-2 group"
-            >
-              <Eraser className="w-3.5 h-3.5 text-[#DC2626] group-hover:rotate-12 transition-transform duration-300" />
-              <span>Clear Participants Data</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Questions Header & Add Button */}
-        <div className="flex items-center justify-between mb-8 pb-4 border-b border-[#E0F2FE]">
-          <div>
-            <h2 className="font-serif text-3xl font-bold text-[#0F172A]">
-              Questions & Polls ({event.questions.length})
-            </h2>
-            <p className="text-xs text-[#475569] mt-0.5">
-              Draft questions to be presented sequentially during the live session
-            </p>
-          </div>
-
-          <button
-            onClick={openAddModal}
-            className="bg-[#06B6D4] hover:bg-[#0891B2] text-[#FFFFFF] px-5 py-3 rounded-2xl font-medium text-sm transition-all shadow-xs flex items-center gap-2"
+      <section className="pass pass-tall mt-3 [--stub:15rem]">
+        <div className="p-7 sm:p-10">
+          <p className="eyebrow">Event</p>
+          <h1 className="mt-3 break-words text-4xl leading-[1.1] sm:text-5xl">{event.title}</h1>
+          <p className="mt-4 text-lg text-soft">
+            {event.questions.length} {event.questions.length === 1 ? 'question' : 'questions'},{' '}
+            {people.toLocaleString('en-IN')} {people === 1 ? 'person has' : 'people have'} joined
+          </p>
+          <Link
+            to={`/host/live/${id}`}
+            className={`btn btn-primary mt-8 min-h-14 sm:px-7 sm:text-lg ${event.questions.length ? '' : 'pointer-events-none opacity-50'}`}
+            aria-disabled={!event.questions.length}
           >
-            <Plus className="w-4 h-4" />
-            <span>Add Question</span>
-          </button>
+            <Play /> Open the big screen
+          </Link>
         </div>
+        <div className="grid place-content-center justify-items-center gap-3 p-6 text-center">
+          <QRCodeSVG value={joinUrl} level="M" fgColor="#14272B" bgColor="transparent" size={132} />
+          <span className="text-sm font-semibold text-soft">Hall code</span>
+          <strong className="-mt-2 text-3xl tracking-[0.14em]">{event.roomCode}</strong>
+        </div>
+      </section>
 
-        {/* Questions List */}
-        {event.questions.length === 0 ? (
-          <div className="text-center bg-[#FFFFFF] rounded-3xl border border-[#E0F2FE] p-16 space-y-4">
-            <div className="w-14 h-14 rounded-full bg-[#F0F9FF] flex items-center justify-center text-[#06B6D4] mx-auto">
-              <HelpCircle className="w-6 h-6" />
-            </div>
-            <h3 className="font-serif text-2xl font-semibold text-[#0F172A]">No questions added yet</h3>
-            <p className="text-sm text-[#475569] max-w-md mx-auto">
-              Add your first multiple-choice question or poll prompt to start your quiz collection.
-            </p>
-            <button
-              onClick={openAddModal}
-              className="inline-flex items-center gap-2 text-sm font-semibold text-[#06B6D4] hover:underline pt-2"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Create First Question</span>
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-6">
-            <AnimatePresence>
-              {event.questions.map((q: any, index: number) => (
-                <motion.div
-                  key={q.id}
-                  initial={{ opacity: 0, y: 15 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.96 }}
-                  className="bg-[#FFFFFF] rounded-3xl border border-[#E0F2FE] p-7 shadow-lux flex flex-col md:flex-row gap-6 justify-between items-start"
-                >
-                  <div className="flex-1 space-y-4">
-                    {/* Header: Question Number & Title */}
-                    <div className="flex items-start gap-4">
-                      <span className="w-8 h-8 rounded-full bg-[#F97316] text-[#FFFFFF] text-xs font-serif font-bold flex items-center justify-center flex-shrink-0 mt-0.5">
-                        Q{index + 1}
-                      </span>
-                      <div className="space-y-1">
-                        <h3 className="font-serif text-2xl font-bold text-[#0F172A] leading-snug">
-                          {q.text}
-                        </h3>
-                        <div className="flex items-center gap-2 text-xs text-[#475569]">
-                          <Clock className="w-3.5 h-3.5 text-[#06B6D4]" />
-                          <span>{q.timeLimit > 0 ? `${q.timeLimit} seconds timer` : 'Manual advance (No timer)'}</span>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Options Grid */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                      {q.options.map((opt: string, optIdx: number) => {
-                        const isCorrect = q.correctOption === optIdx;
-                        return (
-                          <div
-                            key={optIdx}
-                            className={`p-3.5 rounded-2xl border text-sm transition-all flex items-center gap-3 ${
-                              isCorrect
-                                ? 'bg-[#ECFEFF] border-[#06B6D4] text-[#0F172A] font-semibold shadow-xs'
-                                : 'bg-[#FFFFFF] border-[#E0F2FE] text-[#334155]'
-                            }`}
-                          >
-                            <span className={`w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center ${
-                              isCorrect ? 'bg-[#06B6D4] text-white' : 'bg-[#E0F2FE] text-[#475569]'
-                            }`}>
-                              {['A', 'B', 'C', 'D'][optIdx]}
-                            </span>
-                            <span className="flex-1">{opt}</span>
-                            {isCorrect && (
-                              <CheckCircle className="w-4 h-4 text-[#06B6D4]" />
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Question Controls */}
-                  <div className="flex md:flex-col gap-2 pt-4 md:pt-0 border-t md:border-t-0 md:border-l border-[#E0F2FE] md:pl-6 w-full md:w-auto justify-end">
-                    <button
-                      onClick={() => openEditModal(q)}
-                      className="p-3 rounded-2xl bg-[#FFFFFF] hover:bg-[#F0F9FF] text-[#475569] hover:text-[#0F172A] border border-[#E0F2FE] transition-colors"
-                      title="Edit Question"
-                    >
-                      <Edit2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => handleDeleteQuestion(q.id)}
-                      className="p-3 rounded-2xl bg-[#FFFFFF] hover:bg-rose-50 text-[#475569] hover:text-rose-600 border border-[#E0F2FE] hover:border-rose-200 transition-colors"
-                      title="Delete Question"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </motion.div>
-              ))}
-            </AnimatePresence>
-          </div>
-        )}
-      </main>
-
-      <Footer />
-
-      {isModalOpen && (
-        <QuestionForm
-          initialData={editingQuestion}
-          onClose={() => setIsModalOpen(false)}
-          onSubmit={editingQuestion ? handleEditQuestion : handleAddQuestion}
-        />
+      <div className="mt-6 flex flex-wrap gap-3">
+        <button type="button" className="btn btn-quiet" onClick={() => navigate(`/host/live/${id}?results`)} disabled={!people}>
+          <Gauge /> See the result
+        </button>
+        <button type="button" className="btn btn-quiet" onClick={() => setStyling(true)}>
+          <SlidersHorizontal /> Final result design
+        </button>
+        <button type="button" className="btn btn-quiet" onClick={download} disabled={!people}>
+          <Download /> Download report
+        </button>
+        <button type="button" className="btn btn-danger" onClick={() => setClearing(true)} disabled={!people}>
+          <Eraser /> Clear people and answers
+        </button>
+      </div>
+      {people > 0 && !event.isLive && (
+        <p className="mt-3 text-soft">Rehearsed already? Clear people and answers before the real show starts.</p>
       )}
 
-      <ConfirmModal
-        isOpen={deleteModal.isOpen}
-        title="Delete Question"
-        message="Are you sure you want to delete this question? This action cannot be undone."
-        confirmText="Delete"
-        onConfirm={executeDelete}
-        onCancel={() => setDeleteModal({ isOpen: false, questionId: null })}
-        isDestructive={true}
-      />
+      <div className="mt-16 flex flex-wrap items-end justify-between gap-4">
+        <h2 className="text-3xl sm:text-4xl">Questions</h2>
+        <button type="button" className="btn btn-primary" onClick={() => setEditing('new')}>
+          <Plus /> Add a question
+        </button>
+      </div>
 
-      <ConfirmModal
-        isOpen={clearDataModal}
-        title="Clear Participants Data"
-        message="Are you sure you want to clear all participant data for this quiz? The quiz itself will remain intact, but all participant responses and records will be permanently deleted."
-        confirmText="Clear Data"
-        onConfirm={handleClearData}
-        onCancel={() => setClearDataModal(false)}
-        isDestructive={true}
-      />
+      {event.questions.length === 0 ? (
+        <div className="card mt-6 px-6 py-16 text-center">
+          <h3 className="text-2xl">What will you ask the hall?</h3>
+          <p className="mx-auto mt-2 max-w-sm text-soft">
+            Take a moment from daily life and write four honest ways to react to it.
+          </p>
+        </div>
+      ) : (
+        <ol className="mt-6 grid gap-5">
+          {event.questions.map((question, i) => {
+            const photo = photoUrl(question);
+            return (
+              <li key={question.id} className="card p-6 sm:p-8">
+                <div className="flex items-start gap-5 sm:gap-7">
+                  <span className="ghost-number mt-1 hidden w-20 shrink-0 text-7xl sm:block" aria-hidden="true">
+                    {String(i + 1).padStart(2, '0')}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-2 font-medium text-soft">
+                      <Clock className="h-4 w-4" />
+                      <span className="sm:hidden">Question {i + 1},</span>
+                      {question.timeLimit ? `${question.timeLimit} seconds` : 'no timer'}
+                    </p>
+                    <h3 className="mt-2 max-w-2xl break-words text-2xl leading-snug">{question.text}</h3>
+                  </div>
+                  <div className="flex shrink-0 gap-2">
+                    <button type="button" className="btn btn-quiet btn-icon" onClick={() => setEditing(question)} aria-label={`Edit question ${i + 1}`}>
+                      <Pencil />
+                    </button>
+                    <button type="button" className="btn btn-danger btn-icon" onClick={() => setRemoving(question)} aria-label={`Delete question ${i + 1}`}>
+                      <Trash2 />
+                    </button>
+                  </div>
+                </div>
+                <div className="mt-5 flex flex-col gap-5 sm:flex-row sm:pl-[6.75rem]">
+                  {photo && (
+                    <img src={photo} alt="" loading="lazy" className="h-36 w-full shrink-0 rounded-2xl border border-line object-cover sm:w-52" />
+                  )}
+                  <ul className="grid flex-1 content-start gap-2.5 md:grid-cols-2">
+                    {question.options.map((option, o) => (
+                      <li key={o} className="flex items-center gap-3 rounded-2xl border border-line bg-white/90 px-3.5 py-2.5">
+                        <span className="letter !h-8 !w-8 text-sm">{LETTERS[o]}</span>
+                        <span className="min-w-0 flex-1 break-words leading-snug">{option}</span>
+                        <span
+                          className="h-3 w-3 shrink-0 rounded-full"
+                          style={{ background: states[o]?.themeColor }}
+                          title={states[o]?.alert}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                {(question.photo ?? 0) > HEAVY_PHOTO && (
+                  <p className="mt-4 rounded-2xl bg-orange-pale px-4 py-3 font-medium text-orange-deep">
+                    This photo is {((question.photo ?? 0) / 1e6).toFixed(1)} MB and slow for phones. Edit the question and
+                    choose the photo again to make it light.
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
 
-      <ConcludeSettingsModal
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        onSave={handleSaveConfig}
-        initialConfig={event?.concludeConfig}
+      {editing && (
+        <QuestionForm
+          initial={editing === 'new' ? null : editing}
+          states={states}
+          onClose={() => setEditing(null)}
+          onSubmit={saveQuestion}
+        />
+      )}
+      {styling && <ConcludeSettingsModal saved={event.concludeConfig} onClose={() => setStyling(false)} onSave={saveConfig} />}
+      <ConfirmModal
+        isOpen={!!removing}
+        title="Delete this question?"
+        message={`"${removing?.text}" and the answers to it will be gone. This cannot be undone.`}
+        confirmText="Delete question"
+        onConfirm={() =>
+          void attempt(
+            () => api.delete(`/questions/${removing?.id}`),
+            'Question deleted',
+            'The question was not deleted. Please try again.'
+          )
+        }
+        onCancel={() => setRemoving(null)}
       />
-    </div>
+      <ConfirmModal
+        isOpen={clearing}
+        title="Clear people and answers?"
+        message={`${people.toLocaleString('en-IN')} ${people === 1 ? 'person and their' : 'people and their'} answers will be gone. The questions stay. This cannot be undone.`}
+        confirmText="Clear all"
+        onConfirm={() =>
+          void attempt(
+            () => api.delete(`/events/${id}/clear-data`),
+            'Ready for a fresh show',
+            'Nothing was cleared. Please try again.'
+          )
+        }
+        onCancel={() => setClearing(false)}
+      />
+    </Page>
   );
-};
-
-export default EventDetails;
+}

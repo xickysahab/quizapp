@@ -12,6 +12,9 @@ const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   message: 'Too many login attempts. Please try again in a few minutes.',
+  // Behind a proxy the whole hall can share one address. Counting per account keeps
+  // a stranger's wrong guesses from locking the host out in the middle of a show.
+  by: (req) => String(req.body?.email ?? '').trim().toLowerCase(),
 });
 
 router.post('/register', authenticateHost, register);

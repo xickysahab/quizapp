@@ -3,47 +3,16 @@ import prisma from '../config/prisma';
 import { AuthRequest } from '../middleware/auth.middleware';
 import { canManage } from '../utils/eventAccess';
 import { responseBatcher } from '../utils/responseBatcher';
+import { leadersOf, tally, tallyQuestions, toPercentages } from '../utils/results';
 import { toCsv } from '../utils/csv';
 
-/**
- * Whole-number percentages that always add up to 100 (when anything was
- * answered). Plain rounding leaves the total at 99 or 101, which looks broken on
- * the results screen.
- */
-function toPercentages(counts: number[], total: number): number[] {
-  if (total <= 0) return counts.map(() => 0);
-
-  const exact = counts.map((count) => (count / total) * 100);
-  const result = exact.map((value) => Math.floor(value));
-  let remaining = 100 - result.reduce((sum, value) => sum + value, 0);
-
-  const byLargestRemainder = exact
-    .map((value, index) => ({ index, fraction: value - Math.floor(value) }))
-    .sort((a, b) => b.fraction - a.fraction);
-
-  for (const { index } of byLargestRemainder) {
-    if (remaining <= 0) break;
-    const current = result[index];
-    if (current === undefined) continue;
-    result[index] = current + 1;
-    remaining -= 1;
-  }
-
-  return result;
-}
+const LETTERS = ['A', 'B', 'C', 'D', 'E', 'F'];
 
 export const getQuestionAnalytics = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
-    const questionId = req.params.id as string;
-
-    await responseBatcher.flush();
-
     const question = await prisma.question.findUnique({
-      where: { id: questionId },
-      include: {
-        event: true,
-        responses: true,
-      },
+      where: { id: req.params.id as string },
+      select: { id: true, options: true, event: { select: { hostId: true } } },
     });
 
     if (!question || !(await canManage(req.user?.userId, question.event))) {
@@ -51,22 +20,8 @@ export const getQuestionAnalytics = async (req: AuthRequest, res: Response): Pro
       return;
     }
 
-    const totalResponses = question.responses.length;
-    const optionCounts = Array(question.options.length).fill(0);
-
-    question.responses.forEach((response) => {
-      if (response.selectedOption >= 0 && response.selectedOption < optionCounts.length) {
-        optionCounts[response.selectedOption] = (optionCounts[response.selectedOption] || 0) + 1;
-      }
-    });
-
-    const percentages = toPercentages(optionCounts, totalResponses);
-
-    res.status(200).json({
-      totalResponses,
-      optionCounts,
-      percentages,
-    });
+    await responseBatcher.flushAll();
+    res.status(200).json((await tallyQuestions([question]))[0]);
   } catch (error) {
     console.error('Analytics error:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -76,15 +31,17 @@ export const getQuestionAnalytics = async (req: AuthRequest, res: Response): Pro
 export const exportEventAnalytics = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const eventId = req.params.id as string;
-    await responseBatcher.flush();
+    await responseBatcher.flushAll();
 
     const event = await prisma.event.findUnique({
       where: { id: eventId },
       include: {
         questions: {
           orderBy: { order: 'asc' },
+          select: { id: true, text: true, options: true },
         },
         participants: {
+          orderBy: { joinedAt: 'asc' },
           include: {
             responses: true,
           },
@@ -97,12 +54,26 @@ export const exportEventAnalytics = async (req: AuthRequest, res: Response): Pro
       return;
     }
 
+    if (event.participants.length === 0) {
+      res.status(400).json({ message: 'No participants data to export' });
+      return;
+    }
+
+    const optionCount = Math.max(...event.questions.map((q) => q.options.length), 0);
+
     const csvData = event.participants.map((p) => {
+      const counts = Array.from(
+        { length: optionCount },
+        (_, option) => p.responses.filter((r) => r.selectedOption === option).length
+      );
       const row: Record<string, string | number> = {
         ParticipantName: p.name,
         JoinedAt: p.joinedAt.toISOString(),
-        TotalScore: p.responses.filter((r) => r.isCorrect).length,
+        Mostly: leadersOf(counts).map((option) => LETTERS[option]).join(' and ') || 'No answers',
       };
+      toPercentages(counts).forEach((percentage, option) => {
+        row[`${LETTERS[option]} %`] = percentage;
+      });
 
       event.questions.forEach((q, index) => {
         const response = p.responses.find((r) => r.questionId === q.id);
@@ -115,16 +86,10 @@ export const exportEventAnalytics = async (req: AuthRequest, res: Response): Pro
       return row;
     });
 
-    if (csvData.length === 0) {
-      res.status(400).json({ message: 'No participants data to export' });
-      return;
-    }
-
-    const csv = toCsv(csvData);
-
-    res.header('Content-Type', 'text/csv');
+    res.header('Content-Type', 'text/csv; charset=utf-8');
     res.attachment(`${event.title.replace(/\s+/g, '_')}_Analytics.csv`);
-    res.send(csv);
+    // The byte order mark makes Excel read Hindi names and questions correctly.
+    res.send(`\uFEFF${toCsv(csvData)}`);
   } catch (error) {
     console.error('Export error:', error);
     res.status(500).json({ message: 'Internal server error' });
@@ -134,15 +99,15 @@ export const exportEventAnalytics = async (req: AuthRequest, res: Response): Pro
 export const getEventSummaryAnalytics = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const eventId = req.params.id as string;
-    await responseBatcher.flush();
+    await responseBatcher.flushAll();
 
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      include: {
-        questions: {
-          orderBy: { order: 'asc' },
-          include: { responses: true },
-        },
+      select: {
+        id: true,
+        title: true,
+        hostId: true,
+        questions: { orderBy: { order: 'asc' }, select: { id: true, text: true, options: true } },
       },
     });
 
@@ -151,54 +116,23 @@ export const getEventSummaryAnalytics = async (req: AuthRequest, res: Response):
       return;
     }
 
-    const maxOptions = event.questions.reduce((max, q) => Math.max(max, q.options.length), 0);
-    const optionCount = maxOptions || 0;
-    let collectiveTotalResponses = 0;
-    const collectiveOptionCounts: number[] = Array(optionCount).fill(0);
+    const tallies = await tallyQuestions(event.questions);
 
-    const summary = event.questions.map((question) => {
-      const totalResponses = question.responses.length;
-      const optionCounts = Array(question.options.length).fill(0);
-
-      question.responses.forEach((response) => {
-        if (response.selectedOption >= 0 && response.selectedOption < optionCounts.length) {
-          optionCounts[response.selectedOption] = (optionCounts[response.selectedOption] || 0) + 1;
-        }
-        if (response.selectedOption >= 0 && response.selectedOption < optionCount) {
-          collectiveOptionCounts[response.selectedOption] =
-            (collectiveOptionCounts[response.selectedOption] || 0) + 1;
-          collectiveTotalResponses++;
-        }
-      });
-
-      const percentages = toPercentages(optionCounts, totalResponses);
-
-      return {
-        id: question.id,
-        text: question.text,
-        options: question.options,
-        correctOption: question.correctOption,
-        totalResponses,
-        optionCounts,
-        percentages,
-      };
-    });
-
-    // Share of all answers cast, not the average of each question's percentages:
-    // the latter gives a 5-response question the same weight as a 500-response one.
-    const collectivePercentages = toPercentages(collectiveOptionCounts, collectiveTotalResponses);
+    // Share of all answers given, not the average of each question's percentages:
+    // the latter gives a 5-answer question the same weight as a 500-answer one.
+    const collective = tally(
+      tallies.flatMap((t) => t.counts.map((count, option) => ({ option, count }))),
+      Math.max(...event.questions.map((q) => q.options.length), 0)
+    );
 
     res.status(200).json({
       eventId: event.id,
       title: event.title,
-      totalParticipants: await prisma.participant.count({ where: { eventId } }),
-      questions: summary,
-      collective: {
-        totalResponses: collectiveTotalResponses,
-        optionCounts: collectiveOptionCounts,
-        percentages: collectivePercentages,
-        optionsText: event.questions[0]?.options ?? [],
-      },
+      totalParticipants: await prisma.participant.count({
+        where: { eventId, responses: { some: {} } },
+      }),
+      questions: event.questions.map((question, index) => ({ ...question, ...tallies[index] })),
+      collective,
     });
   } catch (error) {
     console.error('Summary analytics error:', error);

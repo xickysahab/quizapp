@@ -1,129 +1,91 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
+import type { FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
-import api from '../services/api';
+import { ArrowRight } from 'lucide-react';
+import api, { messageOf } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import Navbar from '../components/Navbar';
-import Footer from '../components/Footer';
-import { ArrowRight, Lock, Mail } from 'lucide-react';
-import brandLogo from '../assets/sahaj-spirit.jpeg';
-import { motion } from 'framer-motion';
+import { Emblem } from '../components/Emblem';
+import Page from '../components/Page';
 
-const Login: React.FC = () => {
+export default function Login() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-
   const navigate = useNavigate();
   const { login } = useAuth();
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
     setError('');
     setLoading(true);
-
     try {
-      const response = await api.post('/auth/login', { email, password });
-      login(response.data.user, response.data.token);
+      const { data } = await api.post('/auth/login', { email: email.trim(), password });
+      login(data.user, data.token);
       navigate('/dashboard');
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Login failed. Please verify credentials.');
+    } catch (err) {
+      setError(messageOf(err, 'Could not reach the server. Check your internet and try again.'));
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col font-sans relative selection:bg-[#E0F2FE]">
-      <Navbar />
-
-      <main className="flex-1 pt-32 pb-24 px-6 md:px-12 flex items-center justify-center bg-ambient-glow">
-        <motion.div
-          initial={{ opacity: 0, y: 20 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.6, ease: [0.16, 1, 0.3, 1] }}
-          className="max-w-md w-full bg-[#FFFFFF] rounded-3xl p-8 md:p-10 shadow-lux-lg border border-[#E0F2FE] relative"
+    <Page className="grid flex-1 place-items-center">
+      <div className="relative w-full max-w-md pt-20">
+        <svg
+          viewBox="0 0 400 400"
+          className="absolute left-1/2 top-20 w-[42rem] max-w-none -translate-x-1/2 -translate-y-1/2"
+          fill="none"
+          stroke="var(--color-cyan)"
+          aria-hidden="true"
         >
-          {/* Header */}
-          <div className="text-center mb-8">
-            <img 
-              src={brandLogo} 
-              alt="Sahaj Spirit Logo" 
-              className="w-12 h-12 rounded-2xl object-cover mx-auto mb-4 shadow-sm border border-[#E0F2FE]"
-            />
-            <span className="text-[11px] font-semibold tracking-[0.2em] text-[#06B6D4] uppercase">
-              Host Portal
-            </span>
-            <h2 className="font-serif text-3xl font-bold text-[#0F172A] mt-1">
-              Welcome Back
-            </h2>
-            <p className="text-sm text-[#475569] mt-1">
-              Sign in to manage live quizzes & audience polls
-            </p>
+          {[62, 104, 150, 198].map((r, i) => (
+            <circle key={r} cx="200" cy="200" r={r} strokeWidth="0.8" opacity={0.45 - i * 0.09} />
+          ))}
+        </svg>
+        <Emblem className="absolute left-1/2 top-0 z-10 w-40 -translate-x-1/2" />
+        <form onSubmit={handleLogin} className="card relative grid gap-5 px-6 pb-8 pt-28 sm:px-9">
+          <div className="text-center">
+            <h1 className="text-4xl">Welcome, host</h1>
+            <p className="mt-2 text-soft">Sign in to prepare your event and run the big screen.</p>
           </div>
 
+          <label className="field">
+            <span>Email</span>
+            <input
+              type="email"
+              required
+              className="input"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              autoComplete="username"
+            />
+          </label>
+          <label className="field">
+            <span>Password</span>
+            <input
+              type="password"
+              required
+              className="input"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              autoComplete="current-password"
+            />
+          </label>
+
           {error && (
-            <motion.div
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              className="bg-[#FFF5F5] border border-[#FEB2B2] text-[#C53030] p-3.5 rounded-2xl text-xs font-medium text-center mb-6"
-            >
+            <p role="alert" className="rounded-2xl bg-[#fdf0f0] px-4 py-3 font-medium text-danger">
               {error}
-            </motion.div>
+            </p>
           )}
 
-          <form onSubmit={handleLogin} className="space-y-5">
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-                Email Address
-              </label>
-              <div className="relative">
-                <Mail className="w-4 h-4 text-[#94A3B8] absolute left-4 top-1/2 -translate-y-1/2" />
-                <input
-                  type="email"
-                  required
-                  className="w-full pl-11 pr-4 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] text-sm focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] outline-none transition-all"
-                  placeholder="you@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-                Password
-              </label>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-[#94A3B8] absolute left-4 top-1/2 -translate-y-1/2" />
-                <input
-                  type="password"
-                  required
-                  className="w-full pl-11 pr-4 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] text-sm focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] outline-none transition-all"
-                  placeholder="••••••••"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] font-medium py-3.5 rounded-2xl transition-all shadow-md hover:shadow-lg flex items-center justify-center gap-2 group mt-2 disabled:opacity-50"
-            >
-              <span>{loading ? 'Authenticating...' : 'Sign In as Host'}</span>
-              <ArrowRight className="w-4 h-4 text-[#06B6D4] group-hover:translate-x-1 transition-transform" />
-            </button>
-          </form>
-
-
-        </motion.div>
-      </main>
-
-      <Footer />
-    </div>
+          <button type="submit" disabled={loading} className="btn btn-primary min-h-14 text-lg">
+            {loading ? 'Signing in' : 'Sign in'}
+            <ArrowRight />
+          </button>
+        </form>
+      </div>
+    </Page>
   );
-};
-
-export default Login;
+}

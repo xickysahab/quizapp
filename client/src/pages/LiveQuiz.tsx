@@ -1,375 +1,381 @@
-import React, { useEffect, useState } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import { Loader2, CheckCircle2, Award, ArrowLeft, Clock, Info, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useNavigate, useParams } from 'react-router-dom';
+import { Check, Info, Lock } from 'lucide-react';
+import axios from 'axios';
 import toast from 'react-hot-toast';
-import brandLogo from '../assets/sahaj-spirit.jpeg';
+import api, { messageOf } from '../services/api';
 import { socket, connectSocket } from '../socket/socket';
-import api from '../services/api';
-import { motion, AnimatePresence } from 'framer-motion';
+import { photoUrl, syncClock, useSecondsLeft } from '../lib/live';
+import { LETTERS } from '../lib/resultConfig';
+import { lineHeight } from '../lib/stage';
+import type { LiveQuestion } from '../types';
+import Backdrop from '../components/Backdrop';
+import Breath from '../components/Breath';
+import { Emblem } from '../components/Emblem';
+import Modal from '../components/Modal';
+import PersonalResult from '../components/PersonalResult';
+import Timer from '../components/Timer';
 
-const getImageSrc = (img: any) => {
-  if (!img) return '';
-  try {
-    if (typeof img === 'string') return img;
-    if (img instanceof ArrayBuffer || (img.buffer && img.buffer instanceof ArrayBuffer)) {
-      return new TextDecoder().decode(new Uint8Array(img));
-    }
-    if (img.type === 'Buffer' && img.data) {
-      return new TextDecoder().decode(new Uint8Array(img.data));
-    }
-    if (typeof img === 'object') {
-      const values = Object.values(img) as number[];
-      if (values.length > 0 && typeof values[0] === 'number') {
-        return new TextDecoder().decode(new Uint8Array(values));
-      }
-    }
-  } catch (e) {
-    console.error('Error decoding image:', e);
-  }
-  return 'DEBUG:' + typeof img + ':' + (img instanceof ArrayBuffer) + ':' + (img?.type) + ':' + Object.keys(img || {}).slice(0, 3).join(',');
-};
+interface Live {
+  question: LiveQuestion;
+  /** Without a start time the answers are locked. */
+  startedAt: number | null;
+  /** Height of the view when the question arrives. Read once, so that a browser bar
+      sliding away cannot move the answers under a finger. */
+  height: number;
+}
 
-const LiveQuiz: React.FC = () => {
-  const { roomCode } = useParams<{ roomCode: string }>();
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+export default function LiveQuiz() {
   const navigate = useNavigate();
+  // Back at the door, the code is already filled in and one tap is enough.
+  const door = `/?code=${useParams().roomCode ?? ''}`;
+  const [me] = useState(() => ({
+    id: localStorage.getItem('participantId'),
+    name: localStorage.getItem('participantName') ?? '',
+    eventId: localStorage.getItem('eventId'),
+    eventTitle: localStorage.getItem('eventTitle') ?? 'Sahajometer',
+    token: localStorage.getItem('participantToken'),
+  }));
 
-  const [participantName, setParticipantName] = useState<string | null>(null);
-  const [participantId, setParticipantId] = useState<string | null>(null);
-  const [eventId, setEventId] = useState<string | null>(null);
-  const [joinToken, setJoinToken] = useState<string | null>(null);
+  const [live, setLive] = useState<Live | null>(null);
+  const [ended, setEnded] = useState(false);
+  const [choice, setChoice] = useState<number | null>(null);
+  const [saved, setSaved] = useState<number | null>(null);
+  const [connected, setConnected] = useState(true);
+  const [ready, setReady] = useState(false);
+  const [showNote, setShowNote] = useState(false);
 
-  const [activeQuestion, setActiveQuestion] = useState<any>(null);
-  const [currentSelection, setCurrentSelection] = useState<number | null>(null);
-  const [quizEnded, setQuizEnded] = useState(false);
-  const [questionStartedAt, setQuestionStartedAt] = useState<number | null>(null);
-  const [timeLeft, setTimeLeft] = useState<number | null>(null);
-  const [showInfoModal, setShowInfoModal] = useState(false);
+  // The newest tap that still has to reach the server, whether a send is running, the
+  // question on the screen right now, and every answer the server has. Read by code
+  // that outlives a render.
+  const wanted = useRef<{ questionId: string; option: number } | null>(null);
+  const sending = useRef(false);
+  const current = useRef('');
+  const answers = useRef(new Map<string, number>());
+  const newest = useRef(0);
+
+  const leave = useCallback(
+    (message: string) => {
+      toast.error(message);
+      ['participantId', 'eventId', 'participantToken'].forEach((key) => localStorage.removeItem(key));
+      navigate(door, { replace: true });
+    },
+    [navigate, door]
+  );
 
   useEffect(() => {
-    const pName = localStorage.getItem('participantName');
-    const pId = localStorage.getItem('participantId');
-    const eId = localStorage.getItem('eventId');
-    const pToken = localStorage.getItem('participantToken');
-
-    if (!pName || !pId || !eId) {
-      navigate('/');
+    if (!me.id || !me.eventId) {
+      navigate(door, { replace: true });
       return;
     }
 
-    setParticipantName(pName);
-    setParticipantId(pId);
-    setEventId(eId);
-    setJoinToken(pToken);
-
-    connectSocket();
-
-    // Server-side room membership does not survive a dropped connection, so the
-    // join has to be replayed on every (re)connect or this participant silently
-    // stops receiving questions.
-    const joinRoom = () => {
-      socket.emit('participant:join', eId, pId, pToken ?? undefined);
+    // Room membership is lost with every dropped connection, so this runs on each one.
+    const join = () => {
+      setConnected(true);
+      socket
+        .timeout(6000)
+        .emit('participant:join', me.eventId, me.id, me.token ?? undefined, (error: Error | null, now?: number) => {
+          // A phone can wake up on a line that is dead but still looks open.
+          if (error) {
+            if (socket.connected) socket.disconnect().connect();
+            return;
+          }
+          if (now) syncClock(now);
+          setReady(true);
+        });
     };
-    if (socket.connected) joinRoom();
-    socket.on('connect', joinRoom);
-
-    const onQuestionActive = ({
-      question,
-      selectedOption,
-      startedAt,
-    }: {
-      question: any;
+    const onDisconnect = () => setConnected(false);
+    // A phone that wakes up just as the host moves on can hear the old news last.
+    const isOld = ({ version }: { version: number }) => {
+      if (version < newest.current) return true;
+      newest.current = version;
+      return false;
+    };
+    const onQuestion = (data: {
+      version: number;
+      question: LiveQuestion;
       selectedOption?: number | null;
-      startedAt?: number | null;
+      startedAt: number | null;
+      now: number;
     }) => {
-      setCurrentSelection(selectedOption !== undefined && selectedOption !== null ? selectedOption : null);
-      setActiveQuestion(question);
-      setQuestionStartedAt(startedAt ?? Date.now());
-      setTimeLeft(question?.timeLimit && question.timeLimit > 0 ? question.timeLimit : null);
-      setShowInfoModal(false);
+      syncClock(data.now);
+      if (isOld(data)) return;
+      const { id } = data.question;
+      // A question can be asked again. What this phone answered before still counts.
+      const already = answers.current.get(id) ?? data.selectedOption ?? null;
+      current.current = id;
+      setSaved(already);
+      // A tap that is still on its way stays on the screen.
+      if (wanted.current?.questionId !== id) {
+        wanted.current = null;
+        setChoice(already);
+      }
+      setLive({ question: data.question, startedAt: data.startedAt, height: window.innerHeight });
+      setEnded(false);
+      setShowNote(false);
+    };
+    const onLocked = (data: { version: number }) => {
+      if (!isOld(data)) setLive((now) => now && { ...now, startedAt: null });
+    };
+    const onEnded = (data: { version: number }) => {
+      if (isOld(data)) return;
+      setLive(null);
+      setEnded(true);
+    };
+    const onRejected = ({ message }: { message?: string }) =>
+      leave(message || 'This session is no longer valid. Please join again.');
+    const onWake = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (socket.connected) join();
+      else socket.connect();
     };
 
-    const onQuizEnded = () => {
-      toast('Host has ended the quiz.', {
-        icon: '🛑',
-        style: {
-          borderRadius: '10px',
-          background: '#fff',
-          color: '#0F172A',
-        },
-      });
-      setQuizEnded(true);
-      setActiveQuestion(null);
-    };
-
-    const onRejected = ({ message }: { message?: string }) => {
-      toast.error(message || 'This session is no longer valid. Please join again.');
-      localStorage.removeItem('participantId');
-      localStorage.removeItem('participantName');
-      localStorage.removeItem('eventId');
-      localStorage.removeItem('participantToken');
-      navigate('/');
-    };
-
-    socket.on('participant:questionActive', onQuestionActive);
-    socket.on('participant:quizEnded', onQuizEnded);
+    socket.on('connect', join);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onDisconnect);
+    socket.on('participant:questionActive', onQuestion);
+    socket.on('participant:questionLocked', onLocked);
+    socket.on('participant:quizEnded', onEnded);
     socket.on('participant:rejected', onRejected);
+    document.addEventListener('visibilitychange', onWake);
+    connectSocket();
+    if (socket.connected) join();
 
     return () => {
-      socket.off('connect', joinRoom);
-      socket.off('participant:questionActive', onQuestionActive);
-      socket.off('participant:quizEnded', onQuizEnded);
+      socket.off('connect', join);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onDisconnect);
+      socket.off('participant:questionActive', onQuestion);
+      socket.off('participant:questionLocked', onLocked);
+      socket.off('participant:quizEnded', onEnded);
       socket.off('participant:rejected', onRejected);
+      document.removeEventListener('visibilitychange', onWake);
       socket.disconnect();
     };
-  }, [navigate]);
+  }, [me, navigate, door, leave]);
 
+  // The host locks the answers, or the clock does.
+  const locked = useSecondsLeft(live?.startedAt ?? null, live?.question.timeLimit ?? null) === 0 || !live?.startedAt;
+
+  // Every new picture starts at its top. Someone who scrolled down to answer would
+  // otherwise get the next question with its text out of sight.
   useEffect(() => {
-    if (!activeQuestion?.timeLimit) {
-      setTimeLeft(null);
-      return;
-    }
-    const start = questionStartedAt ?? Date.now();
-    const tick = () => {
-      const remaining = Math.max(
-        0,
-        activeQuestion.timeLimit - Math.floor((Date.now() - start) / 1000)
-      );
-      setTimeLeft(remaining);
-    };
-    tick();
-    const interval = setInterval(tick, 250);
-    return () => clearInterval(interval);
-  }, [activeQuestion?.id, activeQuestion?.timeLimit, questionStartedAt]);
+    window.scrollTo(0, 0);
+  }, [live?.question.id, locked, ended]);
 
-  const timeExpired = timeLeft === 0;
-
-  const submitAnswer = async (index: number) => {
-    if (!activeQuestion || timeExpired) return;
-
-    setCurrentSelection(index);
-
-    try {
-      await api.post('/participants/response', {
-        participantId,
-        questionId: activeQuestion.id,
-        selectedOption: index,
-        joinToken: joinToken ?? undefined,
-      });
-      socket.emit('participant:submitAnswer', eventId, participantId, joinToken ?? undefined);
-    } catch (error) {
-      console.error('Failed to submit response', error);
-      toast.error('Unable to save response. The question may have been closed by the host.');
+  const send = async (questionId: string, option: number) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await api.post('/participants/response', {
+          participantId: me.id,
+          questionId,
+          selectedOption: option,
+          joinToken: me.token ?? undefined,
+        });
+        return;
+      } catch (error) {
+        // Halls have patchy networks. Try twice more before bothering anyone.
+        const refused = axios.isAxiosError(error) && error.response && error.response.status < 500;
+        if (refused || attempt === 3) throw error;
+        await pause(attempt * 700);
+      }
     }
   };
 
-  if (quizEnded) {
-    return (
-      <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col items-center justify-center p-6 font-sans relative selection:bg-[#E0F2FE] bg-ambient-glow">
-        <motion.div
-          initial={{ opacity: 0, scale: 0.95 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 0.5 }}
-          className="max-w-md w-full bg-[#FFFFFF] rounded-3xl p-10 text-center shadow-lux-lg border border-[#E0F2FE] space-y-6"
-        >
-          <div className="w-16 h-16 rounded-full bg-[#ECFEFF] text-[#06B6D4] flex items-center justify-center mx-auto shadow-sm">
-            <Award className="w-8 h-8" />
-          </div>
-          <div>
-            <span className="text-[11px] font-semibold tracking-[0.2em] text-[#06B6D4] uppercase">
-              Session Concluded
-            </span>
-            <h1 className="font-serif text-4xl font-bold text-[#0F172A] mt-1">
-              Host has ended the quiz
-            </h1>
-            <p className="text-sm text-[#475569] mt-2">
-              Thank you for participating, <span className="font-semibold text-[#0F172A]">{participantName}</span>. Your responses were recorded.
-            </p>
-          </div>
+  // Taps go out one at a time and only the newest one matters, so a quick A then B
+  // can never arrive as B then A.
+  const answer = async (option: number) => {
+    if (!live || locked || option === choice) return;
+    setChoice(option);
+    wanted.current = { questionId: live.question.id, option };
+    if (sending.current) return;
 
-          <div className="pt-4">
-            <Link
-              to="/"
-              className="inline-flex items-center justify-center gap-2 w-full py-3.5 rounded-2xl bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] font-medium text-sm transition-all"
-            >
-              <ArrowLeft className="w-4 h-4 text-[#06B6D4]" />
-              <span>Return to Home</span>
-            </Link>
-          </div>
-        </motion.div>
-      </div>
-    );
-  }
+    sending.current = true;
+    while (wanted.current) {
+      const next: { questionId: string; option: number } = wanted.current;
+      try {
+        await send(next.questionId, next.option);
+        answers.current.set(next.questionId, next.option);
+        if (current.current === next.questionId) setSaved(next.option);
+        if (wanted.current === next) wanted.current = null;
+      } catch (error) {
+        // A newer tap or a newer question has taken over, so this failure is history.
+        if (wanted.current !== next) continue;
+        wanted.current = null;
+        if (axios.isAxiosError(error) && error.response?.status === 404) {
+          leave('The host has started over. Please join again.');
+        } else {
+          setChoice(answers.current.get(next.questionId) ?? null);
+          toast.error(messageOf(error, 'Not saved. Check your internet and tap again.'));
+        }
+      }
+    }
+    sending.current = false;
+  };
+
+  const question = live?.question;
+  const photo = question && photoUrl(question);
+  const roomy = !!live && live.height > 720;
+  // A tap that was on its way when the answers were locked shows until the server says no.
+  const mine = saved ?? choice;
 
   return (
-    <div className="min-h-screen bg-[#FFFFFF] text-[#0F172A] flex flex-col items-center p-6 font-sans relative selection:bg-[#E0F2FE] bg-ambient-glow">
-      {/* Participant Top Header */}
-      <div className="fixed top-3 left-3 right-3 md:top-6 md:left-6 md:right-6 max-w-xl mx-auto flex items-center justify-between px-4 py-3 md:px-6 rounded-2xl bg-[#FFFFFF]/90 backdrop-blur-lg border border-[#E0F2FE] shadow-sm z-20">
-        <div className="flex items-center gap-2 md:gap-3">
-          <img src={brandLogo} alt="Sahaj Spirit Logo" className="w-6 h-6 md:w-8 md:h-8 rounded-lg object-cover border border-[#E0F2FE] shadow-sm" />
-          <span className="font-serif font-bold text-[13px] md:text-sm text-[#0F172A] tracking-wide">SAHAJOMETER</span>
-        </div>
-        <div className="flex items-center gap-2.5 text-[11px] md:text-xs">
-          <span className="text-[#475569] hidden xs:inline">
-            Player: <strong className="text-[#0F172A]">{participantName}</strong>
-          </span>
-          <span className="px-2.5 py-1 md:px-3 md:py-1.5 rounded-full bg-gradient-to-r from-[#F0F9FF] to-[#E0F2FE] text-[#06B6D4] font-mono font-bold border border-[#BAE6FD]/30 shadow-xs">
-            {roomCode}
-          </span>
-        </div>
-      </div>
+    <div className="flex min-h-svh flex-col">
+      <Backdrop />
+      <header className="mx-auto grid h-20 w-full max-w-lg flat:h-16 flat:max-w-3xl grid-cols-[3.5rem_1fr_3.5rem] items-center gap-3 px-4 text-center">
+        <Emblem className="w-12" />
+        {question ? (
+          <div className="font-semibold text-soft">
+            Question {question.order} of {question.total}
+            {question.total <= 12 && (
+              <span className="mt-1.5 flex justify-center gap-1.5" aria-hidden="true">
+                {Array.from({ length: question.total }, (_, i) => (
+                  <span
+                    key={i}
+                    className={`h-1.5 rounded-full ${
+                      i + 1 === question.order ? 'w-5 bg-orange' : i + 1 < question.order ? 'w-1.5 bg-cyan' : 'w-1.5 bg-[#c3dcde]'
+                    }`}
+                  />
+                ))}
+              </span>
+            )}
+          </div>
+        ) : (
+          <p className="line-clamp-2 font-semibold leading-snug text-soft">{me.eventTitle}</p>
+        )}
+        {question && live.startedAt && question.timeLimit && !locked && (
+          <Timer key={live.startedAt} startedAt={live.startedAt} timeLimit={question.timeLimit} className="w-14 shadow-card" />
+        )}
+      </header>
 
-      <main className="max-w-xl w-full my-auto pt-24 pb-8">
-        <AnimatePresence mode="wait">
-          {!activeQuestion ? (
-            <motion.div
-              key="waiting"
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -15 }}
-              className="bg-[#FFFFFF] rounded-[24px] md:rounded-3xl p-8 md:p-10 text-center shadow-lux-lg border border-[#E0F2FE] space-y-6"
-            >
-              <div className="w-16 h-16 rounded-full bg-[#F0F9FF] text-[#06B6D4] flex items-center justify-center mx-auto">
-                <Loader2 className="w-8 h-8 animate-spin" />
+      {!connected && (
+        <p role="status" className="mx-auto mb-2 rounded-full bg-orange-pale px-4 py-2 font-medium text-orange-deep">
+          Reconnecting to the hall
+        </p>
+      )}
+
+      <main className="mx-auto flex w-full max-w-lg flat:max-w-3xl flex-1 flex-col justify-center px-4 pb-6">
+        {ended && me.id ? (
+          <PersonalResult name={me.name} participantId={me.id} joinToken={me.token} />
+        ) : !question ? (
+          <div className="rise pb-10 text-center" key={String(ready)}>
+            <Breath words>
+              <Emblem className="w-[clamp(7.5rem,24vh,11rem)]" />
+            </Breath>
+            <h1 className="mt-8 text-[2rem] leading-tight">
+              You are in, <span className="accent">{me.name}</span>
+            </h1>
+            <p className="mx-auto mt-3 max-w-[19rem] text-lg text-soft">
+              One of the lights on the big screen is you. Keep this page open, the question comes here by itself.
+            </p>
+            <p className="mt-4 font-semibold text-cyan-deep">Answer honestly. Nobody is keeping score.</p>
+          </div>
+        ) : locked ? (
+          <div className="rise pb-10 text-center" key={`${question.id}-locked`}>
+            {mine !== null ? (
+              <>
+                <Breath>
+                  <span className="counter w-[clamp(6.5rem,18vh,9rem)] font-serif text-6xl font-semibold text-cyan-deep">{LETTERS[mine]}</span>
+                </Breath>
+                <p className="mt-16 text-lg text-soft">Your answer</p>
+                <h1 className="mx-auto mt-1 max-w-xs text-2xl leading-snug">{question.options[mine]}</h1>
+              </>
+            ) : (
+              <h1 className="text-3xl leading-tight">You did not answer this one</h1>
+            )}
+            <p className="mx-auto mt-8 flex w-fit items-center gap-3 rounded-full border border-line bg-white py-2 pl-2 pr-5 font-semibold shadow-card">
+              <span className="grid h-9 w-9 place-items-center rounded-full bg-orange-deep text-white">
+                <Lock className="h-4 w-4" />
+              </span>
+              Answers are locked
+            </p>
+            <p className="mx-auto mt-5 max-w-[17rem] text-soft">
+              {question.order === question.total
+                ? 'Your own Sahajometer opens here next.'
+                : 'The next question comes here by itself.'}
+            </p>
+          </div>
+        ) : (
+          <div className="rise flex flex-1 flex-col pt-3" key={question.id}>
+            <div className="flow-root">
+              {/* On a short screen the photo shrinks to a corner, so all four answers stay in view. */}
+              {photo && !roomy && (
+                <img
+                  src={photo}
+                  alt=""
+                  className="float-right mb-1 ml-3 h-20 w-20 rounded-2xl border-2 border-white object-cover shadow-card"
+                />
+              )}
+              <h1 className={question.text.length > 110 ? 'text-[1.375rem]' : 'text-[1.625rem]'} style={{ lineHeight: lineHeight(question.text, 1.22) }}>
+                {question.text}
+              </h1>
+            </div>
+            {question.description && (
+              <button
+                type="button"
+                onClick={() => setShowNote(true)}
+                className="-ml-1 mt-1 inline-flex min-h-11 w-fit items-center gap-2 px-1 font-semibold text-cyan-deep"
+              >
+                <Info className="h-5 w-5" /> More about this
+              </button>
+            )}
+            {photo && roomy ? (
+              <div className="relative mt-3 min-h-24 max-h-60 flex-1">
+                <img
+                  src={photo}
+                  alt=""
+                  decoding="async"
+                  className="absolute inset-0 h-full w-full rounded-[1.25rem] border-4 border-white object-cover shadow-card"
+                />
               </div>
-              <div className="space-y-2">
-                <span className="text-[11px] font-semibold tracking-[0.2em] text-[#06B6D4] uppercase">
-                  Connected & Ready
-                </span>
-                <h1 className="font-serif text-3xl md:text-4xl font-bold text-[#0F172A]">
-                  You're in, {participantName}!
-                </h1>
-                <p className="text-sm text-[#475569] max-w-sm mx-auto">
-                  Waiting for the host to present the next question...
-                </p>
-              </div>
-            </motion.div>
-          ) : (
-            <motion.div
-              key={activeQuestion.id}
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -15 }}
-              className="bg-[#FFFFFF] rounded-[24px] md:rounded-3xl p-5 sm:p-6 md:p-10 shadow-lux-lg border border-[#E0F2FE] space-y-5 md:space-y-6 relative overflow-hidden"
-            >
-              <div className="flex items-start justify-between gap-4">
-                <div className="flex-1">
-                  <span className="text-[11px] font-semibold tracking-[0.2em] text-[#06B6D4] uppercase">
-                    Active Question
-                  </span>
-                  <div className="flex items-start gap-3 mt-1">
-                    <h2 className="font-serif text-3xl font-bold text-[#0F172A] leading-snug">
-                      {activeQuestion.text}
-                    </h2>
-                    {activeQuestion.description && (
-                      <button
-                        onClick={() => setShowInfoModal(true)}
-                        className="p-1.5 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#06B6D4] rounded-full transition-colors flex-shrink-0 mt-1"
-                      >
-                        <Info className="w-5 h-5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-                {timeLeft !== null && (
-                  <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full border text-xs font-semibold shrink-0 ${
-                    timeExpired
-                      ? 'bg-rose-50 border-rose-200 text-rose-600'
-                      : 'bg-[#FFF7ED] border-[#FFEDD5] text-[#EA580C]'
-                  }`}>
-                    <Clock className="w-3.5 h-3.5" />
-                    <span>{timeExpired ? 'Time up' : `${timeLeft}s`}</span>
-                  </div>
+            ) : (
+              <span className="flex flex-1 items-center justify-end" aria-hidden="true">
+                {live.height > 780 && (
+                  <span className="ghost-number text-[8rem]">{String(question.order).padStart(2, '0')}</span>
                 )}
-              </div>
+              </span>
+            )}
 
-              {/* Image */}
-              {activeQuestion?.image && (
-                <div className="mt-3 flex justify-center">
-                  <img src={getImageSrc(activeQuestion.image)} alt={getImageSrc(activeQuestion.image).substring(0, 50)} className="max-h-40 object-contain rounded-2xl shadow-sm border border-[#E0F2FE]" />
-                </div>
-              )}
+            <div className={`mt-4 grid flat:grid-cols-2 ${roomy ? 'gap-3' : 'gap-2.5'}`} role="radiogroup" aria-label={question.text}>
+              {question.options.map((option, index) => {
+                const chosen = choice === index;
+                return (
+                  <button
+                    key={index}
+                    type="button"
+                    role="radio"
+                    aria-checked={chosen}
+                    onClick={() => answer(index)}
+                    className={`flex ${roomy ? 'min-h-[4.25rem]' : 'min-h-14'} ${live.height < 600 ? 'py-1.5' : 'py-3'} items-center gap-3.5 rounded-[1.25rem] border-2 px-4 text-left text-[1.0625rem] font-medium leading-snug transition-[background-color,border-color,transform] active:scale-[0.98] ${
+                      chosen ? 'border-cyan-deep bg-cyan-pale' : 'border-line bg-white'
+                    }`}
+                  >
+                    <span className={`letter ${chosen ? '' : '!bg-mist !text-cyan-deep'}`}>{LETTERS[index]}</span>
+                    <span className="min-w-0 flex-1 break-words">{option}</span>
+                    {chosen && saved === index && <Check className="h-6 w-6 shrink-0 text-cyan-deep" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
 
-              {/* Options List */}
-              <div className="space-y-3.5 pt-2">
-                {activeQuestion.options.map((opt: string, idx: number) => {
-                  const isSelected = currentSelection === idx;
-                  return (
-                    <button
-                      key={idx}
-                      onClick={() => submitAnswer(idx)}
-                      disabled={timeExpired}
-                      className={`w-full p-4 rounded-xl md:rounded-2xl text-left font-medium text-[15px] transition-all flex items-center justify-between border ${
-                        isSelected
-                          ? 'bg-gradient-to-r from-[#ECFEFF] to-[#F0F9FF] border-[#06B6D4] text-[#0F172A] shadow-md shadow-[#06B6D4]/10 font-semibold ring-1 ring-[#06B6D4]/30'
-                          : 'bg-[#FFFFFF] border-[#E0F2FE] text-[#334155] shadow-xs hover:border-[#06B6D4]/30 hover:bg-[#F8FAFC]'
-                      } ${timeExpired ? 'opacity-70 cursor-not-allowed' : 'active:scale-[0.98]'}`}
-                    >
-                      <div className="flex items-center gap-3.5">
-                        <span
-                          className={`w-8 h-8 rounded-full text-xs font-serif font-bold flex items-center justify-center transition-colors shadow-xs ${
-                            isSelected ? 'bg-[#06B6D4] text-white' : 'bg-[#F1F5F9] text-[#475569] border border-[#E2E8F0]'
-                          }`}
-                        >
-                          {['A', 'B', 'C', 'D'][idx]}
-                        </span>
-                        <span>{opt}</span>
-                      </div>
-
-                      {isSelected && (
-                        <CheckCircle2 className="w-5 h-5 text-[#06B6D4]" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {currentSelection !== null && !timeExpired && (
-                <div className="pt-2 text-center">
-                  <span className="inline-flex items-center gap-2 text-xs font-semibold text-[#06B6D4] bg-[#ECFEFF] px-4 py-2 rounded-full border border-[#E0F2FE]">
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>Response recorded — You may update until host advances</span>
-                  </span>
-                </div>
-              )}
-            </motion.div>
-          )}
-        </AnimatePresence>
+            <p className="mt-4 text-center text-soft" role="status">
+              {choice === null
+                ? 'Tap the one you would really do.'
+                : saved === choice
+                  ? 'Saved. You can still change it.'
+                  : 'Saving'}
+            </p>
+          </div>
+        )}
       </main>
 
-      {showInfoModal && (
-        <div className="fixed inset-0 bg-[#0F172A]/40 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <motion.div
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            exit={{ opacity: 0, scale: 0.95 }}
-            className="bg-white rounded-3xl p-6 md:p-8 max-w-lg w-full shadow-xl relative"
-          >
-            <button
-              onClick={() => setShowInfoModal(false)}
-              className="absolute top-4 right-4 p-2 text-[#94A3B8] hover:text-[#0F172A] transition-colors"
-            >
-              <X className="w-5 h-5" />
-            </button>
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-full bg-[#ECFEFF] flex items-center justify-center text-[#06B6D4]">
-                <Info className="w-5 h-5" />
-              </div>
-              <h3 className="font-serif text-2xl font-bold text-[#0F172A]">Information</h3>
-            </div>
-            <p className="text-[#475569] leading-relaxed text-base md:text-lg whitespace-pre-wrap">
-              {activeQuestion?.description}
-            </p>
-            <button
-              onClick={() => setShowInfoModal(false)}
-              className="mt-8 w-full py-3 bg-[#06B6D4] hover:bg-[#0891B2] text-white rounded-xl font-semibold transition-colors"
-            >
-              Close
-            </button>
-          </motion.div>
-        </div>
+      {showNote && question?.description && (
+        <Modal title="More about this" onClose={() => setShowNote(false)}>
+          <p className="whitespace-pre-wrap text-lg text-soft">{question.description}</p>
+        </Modal>
       )}
     </div>
   );
-};
-
-export default LiveQuiz;
+}

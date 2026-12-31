@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { joinEvent, submitResponse } from '../controllers/participant.controller';
+import { getPersonalResult, joinEvent, submitResponse } from '../controllers/participant.controller';
 import { rateLimit } from '../utils/rateLimit';
 
 const router = Router();
@@ -10,11 +10,12 @@ const router = Router();
 const joinLimiter = rateLimit({
   name: 'join',
   windowMs: 60 * 1000,
-  max: Number(process.env.JOIN_RATE_LIMIT_PER_MINUTE) || 600,
+  max: Number(process.env.JOIN_RATE_LIMIT_PER_MINUTE) || 5000,
   message: 'The room is receiving too many join requests. Please try again in a moment.',
 });
 
 router.post('/join', joinLimiter, joinEvent);
 router.post('/response', submitResponse);
+router.post('/result', getPersonalResult);
 
 export default router;

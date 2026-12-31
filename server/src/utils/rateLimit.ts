@@ -7,15 +7,14 @@ type RateLimitOptions = {
   windowMs: number;
   max: number;
   message?: string;
+  /** Extra part of the bucket key, for limits that are not only per address. */
+  by?: (req: Request) => string;
 };
 
 type Bucket = { count: number; resetAt: number };
 
 const SWEEP_INTERVAL_MS = 60_000;
 
-function clientKey(req: Request): string {
-  return req.ip ?? req.socket.remoteAddress ?? 'unknown';
-}
 
 function reject(res: Response, retryAfterMs: number, message?: string): void {
   res.setHeader('Retry-After', String(Math.max(1, Math.ceil(retryAfterMs / 1000))));
@@ -29,7 +28,9 @@ function reject(res: Response, retryAfterMs: number, message?: string): void {
  * instances; otherwise it counts in process memory, which means the effective
  * limit is multiplied by the number of instances running.
  */
-export function rateLimit({ name, windowMs, max, message }: RateLimitOptions) {
+export function rateLimit({ name, windowMs, max, message, by }: RateLimitOptions) {
+  const clientKey = (req: Request) =>
+    `${req.ip ?? req.socket.remoteAddress ?? 'unknown'}${by ? `:${by(req)}` : ''}`;
   const redis = getRedis();
 
   if (redis) {

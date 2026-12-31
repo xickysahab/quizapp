@@ -128,8 +128,10 @@ export const login = async (req: Request, res: Response): Promise<void> => {
 };
 
 export async function ensureBootstrapAdmin(): Promise<void> {
-  const email = process.env.ADMIN_EMAIL || 'admin@admin.com';
-  const password = process.env.ADMIN_PASSWORD || 'password123';
+  // The fallback pair is public in this repository, so it only exists in development.
+  const isProduction = process.env.NODE_ENV === 'production';
+  const email = process.env.ADMIN_EMAIL || (isProduction ? '' : 'admin@admin.com');
+  const password = process.env.ADMIN_PASSWORD || (isProduction ? '' : 'password123');
   if (!email || !password) return;
 
   const existing = await prisma.user.findUnique({ where: { email } });

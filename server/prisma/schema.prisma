@@ -27,7 +27,7 @@ model Event {
   isLive            Boolean       @default(false)
   currentQuestionId String?
   currentQuestion   Question?     @relation("ActiveQuestion", fields: [currentQuestionId], references: [id], onDelete: SetNull)
-  // Persisted so time limits survive a server restart (in-memory live state is lost).
+  // Empty while the answers are locked. This row is the only record of what is live.
   currentQuestionStartedAt DateTime?
   concludeConfig    Json?
   questions         Question[]

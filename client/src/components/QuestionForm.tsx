@@ -1,262 +1,195 @@
-import React, { useState, useEffect } from 'react';
-import { X, Check, Clock } from 'lucide-react';
-import { motion } from 'framer-motion';
+import { useState } from 'react';
+import type { ChangeEvent, FormEvent } from 'react';
+import { ImagePlus, Trash2 } from 'lucide-react';
 import toast from 'react-hot-toast';
+import { messageOf } from '../services/api';
+import { photoUrl } from '../lib/live';
+import { LETTERS } from '../lib/resultConfig';
+import type { Question, ResultState } from '../types';
+import Modal from './Modal';
+
+export interface QuestionInput {
+  text: string;
+  description: string;
+  options: string[];
+  timeLimit: number;
+  /** Left out when the photo did not change, empty when it was removed. */
+  imageBase64?: string;
+}
 
 interface QuestionFormProps {
   onClose: () => void;
-  onSubmit: (data: any) => Promise<void>;
-  initialData?: any;
+  onSubmit: (data: QuestionInput) => Promise<void>;
+  initial: Question | null;
+  states: ResultState[];
 }
 
-const QuestionForm: React.FC<QuestionFormProps> = ({ onClose, onSubmit, initialData }) => {
-  const [text, setText] = useState('');
-  const [imageBase64, setImageBase64] = useState('');
-  const [description, setDescription] = useState('');
-  const [options, setOptions] = useState(['', '', '', '']);
-  const [correctOption, setCorrectOption] = useState<number | null>(null);
-  const [timeLimit, setTimeLimit] = useState<number>(30);
-  const [loading, setLoading] = useState(false);
+const times = [
+  [0, 'No timer'],
+  [15, '15 s'],
+  [30, '30 s'],
+  [60, '1 min'],
+  [120, '2 min'],
+] as const;
 
-  useEffect(() => {
-    if (initialData) {
-      setText(initialData.text);
-      let initialImg = '';
-      if (initialData.image) {
-         if (typeof initialData.image === 'string') {
-           initialImg = initialData.image;
-         } else if (initialData.image.type === 'Buffer' && initialData.image.data) {
-           initialImg = new TextDecoder().decode(new Uint8Array(initialData.image.data));
-         } else if (typeof initialData.image === 'object') {
-           const values = Object.values(initialData.image) as number[];
-           if (values.length > 0 && typeof values[0] === 'number') {
-             initialImg = new TextDecoder().decode(new Uint8Array(values));
-           }
-         }
-      } else if (initialData.imageUrl) {
-         initialImg = initialData.imageUrl;
-      }
-      setImageBase64(initialImg);
-      setDescription(initialData.description || '');
-      setOptions(initialData.options.length ? initialData.options : ['', '', '', '']);
-      setCorrectOption(initialData.correctOption !== undefined ? initialData.correctOption : null);
-      setTimeLimit(initialData.timeLimit || 0);
+/** Sharp enough for the big screen, light enough for a thousand phones at once. */
+async function shrinkPhoto(file: File): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, 1280 / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const context = canvas.getContext('2d')!;
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
+
+export default function QuestionForm({ onClose, onSubmit, initial, states }: QuestionFormProps) {
+  const [text, setText] = useState(initial?.text ?? '');
+  const [description, setDescription] = useState(initial?.description ?? '');
+  const [options, setOptions] = useState(() => LETTERS.map((_, i) => initial?.options[i] ?? ''));
+  const [timeLimit, setTimeLimit] = useState(initial ? (initial.timeLimit ?? 0) : 30);
+  const [newPhoto, setNewPhoto] = useState<string>();
+  const [saving, setSaving] = useState(false);
+  const photo = newPhoto === undefined ? initial && photoUrl(initial) : newPhoto;
+
+  const pickPhoto = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      setNewPhoto(await shrinkPhoto(file));
+    } catch {
+      toast.error('That file could not be read as a photo. Try a JPG or PNG.');
     }
-  }, [initialData]);
-
-  const handleOptionChange = (index: number, value: string) => {
-    const newOptions = [...options];
-    newOptions[index] = value;
-    setOptions(newOptions);
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!text.trim() || options.some((opt) => !opt.trim())) {
-      toast.error('Please fill in the question title and all four options.');
-      return;
-    }
-
-    setLoading(true);
+    setSaving(true);
     try {
-      await onSubmit({ text, imageBase64, description, options, correctOption, timeLimit });
+      await onSubmit({
+        text: text.trim(),
+        description: description.trim(),
+        options: options.map((option) => option.trim()),
+        timeLimit,
+        ...(newPhoto !== undefined && { imageBase64: newPhoto }),
+      });
       onClose();
     } catch (error) {
-      console.error('Submit error:', error);
-      toast.error('Failed to save question.');
-    } finally {
-      setLoading(false);
+      toast.error(messageOf(error, 'The question was not saved. Please try again.'));
+      setSaving(false);
     }
   };
 
   return (
-    <div className="fixed inset-0 bg-[#0F172A]/40 backdrop-blur-md flex justify-center p-4 z-50 overflow-y-auto">
-      <motion.div
-        initial={{ opacity: 0, scale: 0.96, y: 15 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: 0.96, y: 15 }}
-        transition={{ duration: 0.25, ease: 'easeOut' }}
-        className="bg-[#FFFFFF] rounded-3xl max-w-2xl w-full p-8 shadow-lux-lg border border-[#E0F2FE] relative m-auto max-h-[95vh] flex flex-col"
-      >
-        {/* Header */}
-        <div className="flex justify-between items-center pb-4 mb-4 border-b border-[#E0F2FE] shrink-0">
-          <div>
-            <span className="text-[11px] font-semibold uppercase tracking-[0.2em] text-[#06B6D4]">
-              Question Builder
-            </span>
-            <h2 className="font-serif text-3xl font-bold text-[#0F172A]">
-              {initialData ? 'Edit Question' : 'Craft New Question'}
-            </h2>
+    <Modal title={initial ? 'Edit question' : 'New question'} onClose={onClose} wide sticky>
+      <form onSubmit={handleSubmit} className="grid gap-7">
+        <label className="field">
+          <span>Question</span>
+          <textarea
+            required
+            rows={2}
+            maxLength={300}
+            className="input font-serif !text-xl font-medium"
+            placeholder="In a meeting, your idea is ignored. What do you do?"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+        </label>
+
+        <fieldset className="grid gap-3">
+          <legend className="field-label mb-1.5">Answers</legend>
+          <p className="text-soft">
+            A letter means the same state in every question. The hall sees the states only at the end.
+          </p>
+          {options.map((option, i) => (
+            <label key={i} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 sm:flex-nowrap">
+              <span className="letter">{LETTERS[i]}</span>
+              <input
+                required
+                maxLength={140}
+                className="input min-w-0 flex-1"
+                aria-label={`Answer ${LETTERS[i]}, counts as ${states[i]?.alert}`}
+                value={option}
+                onChange={(e) => setOptions(options.map((old, j) => (j === i ? e.target.value : old)))}
+              />
+              {states[i] && (
+                <span className="ml-12 flex w-full items-center gap-2 text-sm font-semibold text-soft sm:ml-0 sm:w-36">
+                  <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: states[i].themeColor }} />
+                  {states[i].alert}
+                </span>
+              )}
+            </label>
+          ))}
+        </fieldset>
+
+        <fieldset>
+          <legend className="field-label mb-2.5">Time to answer</legend>
+          <div className="flex flex-wrap gap-2">
+            {times.map(([value, label]) => (
+              <label
+                key={value}
+                className="btn btn-quiet min-w-20 has-checked:border-cyan-deep has-checked:bg-cyan-pale has-focus-visible:outline-3 has-focus-visible:outline-orange"
+              >
+                <input
+                  type="radio"
+                  name="time"
+                  className="sr-only"
+                  checked={timeLimit === value}
+                  onChange={() => setTimeLimit(value)}
+                />
+                {label}
+              </label>
+            ))}
           </div>
-          <button
-            onClick={onClose}
-            className="p-2.5 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#475569] hover:text-[#0F172A] rounded-full transition-all"
-          >
-            <X className="w-5 h-5" />
+        </fieldset>
+
+        <div className="grid gap-6 sm:grid-cols-2">
+          <div className="field content-start">
+            <span className="field-label">Photo, if it helps</span>
+            {photo ? (
+              <div className="relative">
+                <img src={photo} alt="Photo for this question" className="h-40 w-full rounded-2xl border border-line object-cover" />
+                <button
+                  type="button"
+                  className="btn btn-danger btn-icon absolute right-2 top-2"
+                  onClick={() => setNewPhoto('')}
+                  aria-label="Remove the photo"
+                >
+                  <Trash2 />
+                </button>
+              </div>
+            ) : (
+              <label className="grid h-40 cursor-pointer place-content-center justify-items-center gap-2 rounded-2xl border-2 border-dashed border-[#bcd7d9] bg-mist font-semibold text-cyan-deep has-focus-visible:outline-3 has-focus-visible:outline-orange">
+                <ImagePlus className="h-7 w-7" />
+                Choose a photo
+                <input type="file" accept="image/*" className="sr-only" onChange={pickPhoto} />
+              </label>
+            )}
+          </div>
+          <label className="field content-start">
+            <span>Note behind the info button, if needed</span>
+            <textarea
+              className="input h-40 resize-none"
+              maxLength={600}
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap justify-end gap-3">
+          <button type="button" onClick={onClose} className="btn btn-quiet">
+            Cancel
+          </button>
+          <button type="submit" disabled={saving} className="btn btn-primary">
+            {saving ? 'Saving' : 'Save question'}
           </button>
         </div>
-
-        <div className="overflow-y-auto pr-2 pb-2">
-        <form onSubmit={handleSubmit} className="space-y-6">
-          {/* Question Text */}
-          <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-              Question Title
-            </label>
-            <div className="relative">
-              <input
-                type="text"
-                required
-                placeholder="E.g., What is the capital of France?"
-                className="w-full px-5 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] text-base placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] outline-none transition-all shadow-sm"
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Image Upload */}
-          <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-              Image Upload (Optional)
-            </label>
-            <div className="relative">
-              <input
-                type="file"
-                accept="image/*"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    const reader = new FileReader();
-                    reader.onloadend = () => {
-                      setImageBase64(reader.result as string);
-                    };
-                    reader.readAsDataURL(file);
-                  }
-                }}
-                className="w-full px-5 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] text-base focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] outline-none transition-all shadow-sm"
-              />
-              {imageBase64 && (
-                <div className="mt-4 flex flex-col items-start gap-2">
-                  <img src={imageBase64} alt="Preview" className="max-h-32 object-contain rounded-xl shadow-sm border border-[#E0F2FE]" />
-                  <button type="button" onClick={() => setImageBase64('')} className="text-xs font-semibold text-rose-500 hover:text-rose-600 transition-colors">
-                    Remove Image
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Description */}
-          <div>
-            <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-              Description (Optional)
-            </label>
-            <div className="relative">
-              <textarea
-                rows={2}
-                placeholder="Additional context shown in modal during quiz..."
-                className="w-full px-5 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] text-base placeholder:text-[#94A3B8] focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] outline-none transition-all shadow-sm resize-none"
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-              />
-            </div>
-          </div>
-
-          {/* Options */}
-          <div>
-            <div className="flex items-center justify-between mb-3">
-              <label className="block text-xs font-semibold uppercase tracking-wider text-[#475569]">
-                Answer Options
-              </label>
-              <span className="text-xs text-[#06B6D4] italic">
-                Tap radio icon to mark the correct answer
-              </span>
-            </div>
-
-            <div className="space-y-3">
-              {options.map((opt, idx) => {
-                const isSelected = correctOption === idx;
-                return (
-                  <div
-                    key={idx}
-                    className={`flex items-center gap-3 p-3 rounded-2xl border transition-all ${
-                      isSelected
-                        ? 'border-[#06B6D4] bg-[#ECFEFF] shadow-sm'
-                        : 'border-[#E0F2FE] bg-[#FFFFFF] hover:border-[#D8CCC0]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setCorrectOption(isSelected ? null : idx)}
-                      className={`w-7 h-7 rounded-full flex items-center justify-center transition-all ${
-                        isSelected
-                          ? 'bg-[#06B6D4] text-white shadow-sm'
-                          : 'border-2 border-[#D8CCC0] hover:border-[#06B6D4] text-transparent'
-                      }`}
-                    >
-                      <Check className="w-4 h-4" />
-                    </button>
-                    <input
-                      type="text"
-                      required
-                      placeholder={`Option ${idx + 1}`}
-                      className="flex-1 bg-transparent px-2 py-1 outline-none text-[#0F172A] font-medium placeholder:text-[#94A3B8]"
-                      value={opt}
-                      onChange={(e) => handleOptionChange(idx, e.target.value)}
-                    />
-                    {isSelected && (
-                      <span className="text-xs font-semibold tracking-wide uppercase px-3 py-1 rounded-full bg-[#06B6D4]/10 text-[#06B6D4]">
-                        Correct Answer
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Time Limit */}
-          <div>
-            <label className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#475569] mb-2">
-              <Clock className="w-3.5 h-3.5 text-[#06B6D4]" />
-              <span>Time Limit</span>
-            </label>
-            <select
-              value={timeLimit}
-              onChange={(e) => setTimeLimit(Number(e.target.value))}
-              className="w-full px-5 py-3.5 rounded-2xl border border-[#E0F2FE] bg-[#FFFFFF] text-[#0F172A] font-medium outline-none focus:ring-2 focus:ring-[#06B6D4]/20 focus:border-[#06B6D4] transition-all shadow-sm"
-            >
-              <option value={0}>No timer — Manual host advance</option>
-              <option value={15}>15 seconds</option>
-              <option value={30}>30 seconds (Recommended)</option>
-              <option value={60}>60 seconds (1 minute)</option>
-              <option value={120}>120 seconds (2 minutes)</option>
-            </select>
-          </div>
-
-          {/* Submit Action */}
-          <div className="pt-4 flex gap-4 border-t border-[#E0F2FE]">
-            <button
-              type="button"
-              onClick={onClose}
-              className="flex-1 bg-[#F0F9FF] hover:bg-[#E0F2FE] text-[#334155] font-medium py-3.5 rounded-2xl transition-all"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={loading}
-              className="flex-1 bg-[#F97316] hover:bg-[#EA580C] text-[#FFFFFF] font-medium py-3.5 rounded-2xl transition-all shadow-md hover:shadow-lg disabled:opacity-50"
-            >
-              {loading ? 'Saving...' : 'Save Question'}
-            </button>
-          </div>
-        </form>
-        </div>
-      </motion.div>
-    </div>
+      </form>
+    </Modal>
   );
-};
-
-export default QuestionForm;
+}

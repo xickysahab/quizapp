@@ -9,6 +9,7 @@ export default defineConfig({
     tailwindcss(),
   ],
   build: {
-    chunkSizeWarningLimit: 1600,
+    // A hall of phones includes some that stopped updating years ago.
+    target: ['chrome99', 'edge99', 'firefox97', 'safari15.4'],
   }
 })

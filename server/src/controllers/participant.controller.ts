@@ -2,9 +2,8 @@ import { Request, Response } from 'express';
 import crypto from 'crypto';
 import prisma from '../config/prisma';
 import { responseBatcher } from '../utils/responseBatcher';
-import { isSubmitAllowed, recordResponder } from '../utils/liveState';
-
-
+import { liveFields, staleCounts, whyRefused } from '../utils/liveEvent';
+import { tallyPerson } from '../utils/results';
 
 /**
  * Resolve the participant for a request and check the join token issued at join
@@ -127,13 +126,26 @@ export const submitResponse = async (req: Request, res: Response): Promise<void>
     const [participant, question] = await Promise.all([
       authenticateParticipant(String(participantId), joinToken),
       prisma.question.findUnique({
-        where: { id: questionId },
-        include: { event: true },
+        where: { id: String(questionId) },
+        // Named fields only: this runs once per answer, and the row also holds the photo.
+        select: {
+          id: true,
+          eventId: true,
+          options: true,
+          timeLimit: true,
+          event: { select: liveFields },
+        },
       }),
     ]);
 
-    if (!participant || !question) {
-      res.status(404).json({ message: 'Participant or question not found.' });
+    // Not found sends the phone back to join, so it is only for a person who is gone.
+    if (!participant) {
+      res.status(404).json({ message: 'This session is no longer valid. Please join again.' });
+      return;
+    }
+
+    if (!question) {
+      res.status(400).json({ message: 'This question is no longer active.' });
       return;
     }
 
@@ -147,40 +159,53 @@ export const submitResponse = async (req: Request, res: Response): Promise<void>
       return;
     }
 
-    if (!question.event.isLive || question.event.currentQuestionId !== questionId) {
-      res.status(400).json({ message: 'This question is no longer active.' });
+    const refused = whyRefused(question.event, question);
+    if (refused) {
+      res.status(400).json({ message: refused });
       return;
     }
-
-    // The persisted start time is the fallback when in-memory state was lost to a
-    // restart, so a reboot cannot quietly disable time limits.
-    const timed = await isSubmitAllowed(question.eventId, questionId, {
-      startedAt: question.event.currentQuestionStartedAt,
-      timeLimit: question.timeLimit,
-    });
-    if (!timed.ok) {
-      res.status(400).json({ message: timed.message });
-      return;
-    }
-
-    const isCorrect = question.correctOption === optionIndex;
 
     responseBatcher.addResponse({
-      questionId,
+      questionId: question.id,
       participantId: participant.id,
       selectedOption: optionIndex,
-      isCorrect,
     });
+    staleCounts.add(question.eventId);
 
-    const uniqueCount = await recordResponder(question.eventId, participant.id);
-
-    res.status(200).json({
-      message: 'Response queued successfully',
-      batched: true,
-      uniqueCount,
-    });
+    res.status(200).json({ message: 'Response queued successfully', batched: true });
   } catch (error) {
     console.error('Submit response error:', error);
+    res.status(500).json({ message: 'Internal server error' });
+  }
+};
+
+/** One person's own split, for their own phone. Only once the quiz is over. */
+export const getPersonalResult = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { participantId, joinToken } = req.body;
+    const participant = await authenticateParticipant(String(participantId), joinToken);
+    if (!participant) {
+      res.status(404).json({ message: 'This session is no longer valid. Please join again.' });
+      return;
+    }
+
+    const event = await prisma.event.findUnique({
+      where: { id: participant.eventId },
+      select: { isLive: true, concludeConfig: true, questions: { select: { options: true } } },
+    });
+    if (!event || event.isLive) {
+      res.status(409).json({ message: 'Results open when the quiz is over.' });
+      return;
+    }
+
+    const optionCount = Math.max(...event.questions.map((q) => q.options.length), 0);
+    res.status(200).json({
+      ...(await tallyPerson(participant.id, optionCount)),
+      questions: event.questions.length,
+      concludeConfig: event.concludeConfig,
+    });
+  } catch (error) {
+    console.error('Personal result error:', error);
     res.status(500).json({ message: 'Internal server error' });
   }
 };
